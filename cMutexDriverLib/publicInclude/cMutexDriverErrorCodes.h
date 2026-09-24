@@ -1,0 +1,54 @@
+/** ***********************************************
+ * @file cMutexDriverErrorCodes.h
+ * @brief Error codes specific to the mutex driver, past the common error
+ *        codes shared by every module (see commonTypes.h's eCommonErrorCodes_t).
+ * @author Anthony Garza
+ * @copyright All rights reserved 2026
+*************************************************/
+#include <stdint.h>
+#include "commonTypes.h"
+#ifndef C_MUTEX_DRIVER_ERROR_CODES_H
+#define C_MUTEX_DRIVER_ERROR_CODES_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#ifndef MUTEX_DRIVER_ERROR_CODES
+#define MUTEX_DRIVER_ERROR_CODES
+/**
+ * @brief Mutex driver error codes. Starts at END_OF_COMMON_ERRORS so these
+ *        never collide with the common error codes every module shares.
+ */
+typedef enum
+{
+    /** @brief mutexLock()/mutexTryLock() was called while IRQ_ENTER() has
+     *         recorded that we're inside an interrupt. Those two block (or
+     *         could be mistaken for something that should), and an interrupt
+     *         can never be allowed to block -- use mutexTryLockFromISR() instead. */
+    ERROR_MUTEX_LOCK_FROM_INTERRUPT_CONTEXT = END_OF_COMMON_ERRORS,
+    /** @brief mutexTryLockFromISR() was called while IRQ_ENTER() has not
+     *         recorded any active interrupt -- there's no vector address to
+     *         record as a waiter, so this is almost certainly a caller bug. */
+    ERROR_MUTEX_NOT_IN_INTERRUPT_CONTEXT,
+    /** @brief A mutex already has MUTEX_MAX_ISR_WAITERS distinct interrupts
+     *         recorded as waiting on it; this one couldn't be added. */
+    ERROR_MUTEX_ISR_WAITER_LIST_FULL,
+    /** @brief Mutex already locked */
+    ERROR_MUTEX_ALREADY_LOCKED,
+    /** @brief Mutex Pend timeout */
+    ERROR_MUTEX_PEND_TIMEOUT,
+    /** @brief mutexInit() was called while IRQ_ENTER() has recorded that
+     *         we're inside an interrupt -- initializing a mutex isn't
+     *         something an ISR should be doing. */
+    ERROR_MUTEX_INIT_FROM_INTERRUPT_CONTEXT,
+    /** @brief Last mutex driver error code */
+    LAST_MUTEX_DRIVER_ERROR_CODE
+} eMutexDriverErrorCodes_t;
+#endif // MUTEX_DRIVER_ERROR_CODES
+
+#ifdef __cplusplus
+}  /* extern "C" */
+#endif
+
+#endif /* C_MUTEX_DRIVER_ERROR_CODES_H */
