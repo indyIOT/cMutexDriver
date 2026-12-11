@@ -43,7 +43,7 @@ typedef enum
      *         something an ISR should be doing. */
     ERROR_MUTEX_INIT_FROM_INTERRUPT_CONTEXT,
     /** @brief Last mutex driver error code */
-    LAST_MUTEX_DRIVER_ERROR_CODE
+    LAST_MUTEX_DRIVER_ERROR_CODE = ERROR_MUTEX_INIT_FROM_INTERRUPT_CONTEXT
 } eMutexDriverErrorCodes_t;
 #endif // MUTEX_DRIVER_ERROR_CODES
 

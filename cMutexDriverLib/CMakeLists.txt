@@ -79,6 +79,11 @@ target_link_libraries(${MUTEX_DRIVER_LIBRARY_NAME}
         cCommonTypes
 )
 
+# sMutex_t uses _Alignas/_Alignof, so anything that includes the mutex headers
+# (e.g. cCircularBufferDriver) also needs C11. PUBLIC propagates that to
+# consumers -- the top-level CMAKE_C_STANDARD only applies inside this project.
+target_compile_features(${MUTEX_DRIVER_LIBRARY_NAME} PUBLIC c_std_11)
+
 # pthreads isn't linked by default -- only needed (and only available) when
 # MUTEX_BACKEND resolves to MUTEX_BACKEND_PTHREAD, i.e. non-Windows, non-Zephyr
 # builds. Threads::Threads is a no-op on platforms where it isn't applicable.

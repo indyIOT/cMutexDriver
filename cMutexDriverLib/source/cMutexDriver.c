@@ -75,14 +75,15 @@ static uint8_t irqStackDepth = 0U;
 
 /** Error codes and their messages */
 #if ( ( LOG_FULL_ERROR_MESSAGE == DEF_TRUE ) || ( ERROR_MESSAGE_FULL == DEF_TRUE ) )
-#define  MUTEX_DRIVER_ERROR_COUNT  ( LAST_MUTEX_DRIVER_ERROR_CODE - END_OF_COMMON_ERRORS )
-static sErrorCodeMessagePair_t mutexDriverErrorCodeMessagePairs[ MUTEX_DRIVER_ERROR_COUNT ] =
+#define  MUTEX_DRIVER_ERROR_COUNT  ( LAST_MUTEX_DRIVER_ERROR_CODE - END_OF_COMMON_ERRORS + 1U )
+static sErrorCodeMessagePair_t mutexDriverErrorCodeMessagePairs[] =
 {
     { ( ERROR_MUTEX_LOCK_FROM_INTERRUPT_CONTEXT - END_OF_COMMON_ERRORS ), "can never be allowed to block -- use mutexTryLockFromISR() instead." },
     { ( ERROR_MUTEX_NOT_IN_INTERRUPT_CONTEXT - END_OF_COMMON_ERRORS ), "A mutex already has MUTEX_MAX_ISR_WAITERS distinct interrupts" },
     { ( ERROR_MUTEX_ALREADY_LOCKED - END_OF_COMMON_ERRORS ), "Mutex already locked" },
     { ( ERROR_MUTEX_PEND_TIMEOUT - END_OF_COMMON_ERRORS ), "Mutex pend timeout" },
-    { ( ERROR_MUTEX_INIT_FROM_INTERRUPT_CONTEXT - END_OF_COMMON_ERRORS ), "Mutex initialized from interrupt context" }
+    { ( ERROR_MUTEX_INIT_FROM_INTERRUPT_CONTEXT - END_OF_COMMON_ERRORS ), "Mutex initialized from interrupt context" },
+    {  MUTEX_DRIVER_ERROR_COUNT, "INVALID MUTEX ERROR."}
 };
 #endif
 /**************************** HELPER MACROS ************************************/
@@ -159,7 +160,9 @@ sErrorCompact_t createMutexDriverErrorSafe( uint16_t errorCode,
     {
         if( errorMessage != NULL )
         {
+#if ( ( LOG_FULL_ERROR_MESSAGE == DEF_TRUE ) || ( ERROR_MESSAGE_FULL == DEF_TRUE ) )
             errorMessageToUse = errorMessage;
+#endif
         }        
 #if ( ( LOG_FULL_ERROR_MESSAGE == DEF_TRUE ) || ( ERROR_MESSAGE_FULL == DEF_TRUE ) )
         else
@@ -170,6 +173,10 @@ sErrorCompact_t createMutexDriverErrorSafe( uint16_t errorCode,
                 if( errorIndex < MUTEX_DRIVER_ERROR_COUNT )
                 {
                     errorMessageToUse = (uint8_t const *)mutexDriverErrorCodeMessagePairs[ errorIndex ]._errorMessage;
+                }
+                else
+                {
+                    errorMessageToUse = (uint8_t const *)mutexDriverErrorCodeMessagePairs[ MUTEX_DRIVER_ERROR_COUNT ]._errorMessage;
                 }
             }
         }
