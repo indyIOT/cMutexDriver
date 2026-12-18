@@ -34,7 +34,9 @@ typedef enum
     /** @brief A mutex already has MUTEX_MAX_ISR_WAITERS distinct interrupts
      *         recorded as waiting on it; this one couldn't be added. */
     ERROR_MUTEX_ISR_WAITER_LIST_FULL,
-    /** @brief Mutex already locked */
+    /** @brief The calling thread already holds this mutex. Returned by
+     *         mutexLock()/mutexTryLock() instead of locking it a second time,
+     *         which would deadlock (pthread) or silently nest (Win32). */
     ERROR_MUTEX_ALREADY_LOCKED,
     /** @brief Mutex Pend timeout */
     ERROR_MUTEX_PEND_TIMEOUT,
@@ -42,8 +44,15 @@ typedef enum
      *         we're inside an interrupt -- initializing a mutex isn't
      *         something an ISR should be doing. */
     ERROR_MUTEX_INIT_FROM_INTERRUPT_CONTEXT,
-    /** @brief Last mutex driver error code */
-    LAST_MUTEX_DRIVER_ERROR_CODE = ERROR_MUTEX_INIT_FROM_INTERRUPT_CONTEXT
+    /** @brief mutexUnlock() was called by a thread that does not hold the
+     *         mutex (or on a mutex that isn't locked at all). Nothing is
+     *         released and no waiting interrupts are re-pended. Only the
+     *         pthread, Win32 and Zephyr backends can detect this. */
+    ERROR_MUTEX_NOT_OWNER,
+    /** @brief Last mutex driver error code. Keep this pointing at the last
+     *         entry above -- the error message table in cMutexDriver.c is
+     *         sized from it. */
+    LAST_MUTEX_DRIVER_ERROR_CODE = ERROR_MUTEX_NOT_OWNER
 } eMutexDriverErrorCodes_t;
 #endif // MUTEX_DRIVER_ERROR_CODES
 

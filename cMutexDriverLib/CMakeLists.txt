@@ -152,4 +152,58 @@ if( UNIT_TESTS AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unittest/cMutexDriver_test
 
     include(GoogleTest)
     gtest_discover_tests(cMutexDriverTest)
+
+    # --- Same tests against MUTEX_BACKEND_CUSTOM ------------------------------
+    # The library above uses whatever backend this machine auto-detects (Win32
+    # here), so the bare-metal backend's code -- the critical-section lock flag
+    # and the yield/timeout logic -- would otherwise never be compiled or run
+    # by any test. This builds a second copy of the driver forced to the custom
+    # backend and runs the same test file against it. It also turns on the
+    # optional MUTEX_STRUCT_ALIGNMENT_BYTES (off by default) so that code path
+    # is compiled and its layout tests run somewhere, and it turns on
+    # MUTEX_ALLOW_TRY_LOCK_FROM_ISR (off by default) so the "mutexTryLock()
+    # from an ISR is allowed" path is tested here while the default build
+    # tests the "rejected" path. All are PUBLIC so the test sees the same
+    # sMutex_t layout and settings the library was built with.
+    add_library(cMutexDriverCustomBackend STATIC
+        source/cMutexDriver.c
+    )
+    target_include_directories(cMutexDriverCustomBackend
+        PRIVATE
+            include
+        PUBLIC
+            publicInclude
+            ${VERSION_HEADER_DIR}
+    )
+    target_link_libraries(cMutexDriverCustomBackend
+        PUBLIC
+            cCommonMacros
+            cCommonTypes
+    )
+    target_compile_features(cMutexDriverCustomBackend PUBLIC c_std_11)
+    target_compile_definitions(cMutexDriverCustomBackend
+        PUBLIC
+            UNIT_TESTS
+            MUTEX_BACKEND=MUTEX_BACKEND_CUSTOM
+            MUTEX_STRUCT_ALIGNMENT_BYTES=32
+            MUTEX_ALLOW_TRY_LOCK_FROM_ISR=DEF_TRUE
+    )
+    add_dependencies(cMutexDriverCustomBackend GenerateMutexDriverVersion)
+
+    add_executable(
+        cMutexDriverCustomBackendTest
+        unittest/cMutexDriver_test.cpp
+    )
+    target_include_directories(cMutexDriverCustomBackendTest
+        PRIVATE
+            include
+        ../../cCommonMacros/include
+        ../../cCommonTypes/include
+    )
+    target_link_libraries(
+        cMutexDriverCustomBackendTest
+        cMutexDriverCustomBackend
+        GTest::gtest_main
+    )
+    gtest_discover_tests(cMutexDriverCustomBackendTest)
 endif()

@@ -21,9 +21,6 @@ extern "C" {
 
 /******************************** Type definitions ****************************/
 
-#ifndef DWORD
-#define DWORD uint64_t
-#endif
 /********************************Static functions Prototypes *************/
 static uint16_t getModuleId( void );
 static uint8_t const * getModuleVersionString( void );
@@ -31,6 +28,8 @@ static sCommonVersionStruct_t getModuleVersion( void );
 static uint8_t const * getModuleName( void );
 static bool isDriverInitialized( void );
 static void tryAcquireNative( sMutex_t * const mutex, bool * const acquired );
+static void markAcquired( sMutex_t * const mutex );
+static bool isHeldByCaller( sMutex_t const * const mutex );
 
 
 /******************************** Static Global Variables **********************/
@@ -76,15 +75,25 @@ static uint8_t irqStackDepth = 0U;
 /** Error codes and their messages */
 #if ( ( LOG_FULL_ERROR_MESSAGE == DEF_TRUE ) || ( ERROR_MESSAGE_FULL == DEF_TRUE ) )
 #define  MUTEX_DRIVER_ERROR_COUNT  ( LAST_MUTEX_DRIVER_ERROR_CODE - END_OF_COMMON_ERRORS + 1U )
-static sErrorCodeMessagePair_t mutexDriverErrorCodeMessagePairs[] =
+/* createMutexDriverErrorSafe() looks messages up by POSITION in this table
+ * (errorCode - END_OF_COMMON_ERRORS), not by the _errorCode field. So there
+ * must be exactly one entry per eMutexDriverErrorCodes_t value, in the same
+ * order as the enum, followed by one catch-all entry for anything out of
+ * range. The static assert below catches a missing or extra entry; the unit
+ * tests check that every code gets its own message. */
+static sErrorCodeMessagePair_t const mutexDriverErrorCodeMessagePairs[] =
 {
-    { ( ERROR_MUTEX_LOCK_FROM_INTERRUPT_CONTEXT - END_OF_COMMON_ERRORS ), "can never be allowed to block -- use mutexTryLockFromISR() instead." },
-    { ( ERROR_MUTEX_NOT_IN_INTERRUPT_CONTEXT - END_OF_COMMON_ERRORS ), "A mutex already has MUTEX_MAX_ISR_WAITERS distinct interrupts" },
-    { ( ERROR_MUTEX_ALREADY_LOCKED - END_OF_COMMON_ERRORS ), "Mutex already locked" },
+    { ( ERROR_MUTEX_LOCK_FROM_INTERRUPT_CONTEXT - END_OF_COMMON_ERRORS ), "Mutex lock from interrupt context -- an interrupt can never block, use mutexTryLockFromISR()" },
+    { ( ERROR_MUTEX_NOT_IN_INTERRUPT_CONTEXT - END_OF_COMMON_ERRORS ), "mutexTryLockFromISR() called outside of an interrupt" },
+    { ( ERROR_MUTEX_ISR_WAITER_LIST_FULL - END_OF_COMMON_ERRORS ), "Mutex already has MUTEX_MAX_ISR_WAITERS interrupts waiting on it" },
+    { ( ERROR_MUTEX_ALREADY_LOCKED - END_OF_COMMON_ERRORS ), "Mutex already locked by the calling thread" },
     { ( ERROR_MUTEX_PEND_TIMEOUT - END_OF_COMMON_ERRORS ), "Mutex pend timeout" },
     { ( ERROR_MUTEX_INIT_FROM_INTERRUPT_CONTEXT - END_OF_COMMON_ERRORS ), "Mutex initialized from interrupt context" },
-    {  MUTEX_DRIVER_ERROR_COUNT, "INVALID MUTEX ERROR."}
+    { ( ERROR_MUTEX_NOT_OWNER - END_OF_COMMON_ERRORS ), "Mutex unlocked by a thread that does not hold it" },
+    { MUTEX_DRIVER_ERROR_COUNT, "INVALID MUTEX ERROR." }
 };
+AG_STATIC_ASSERT( ( sizeof( mutexDriverErrorCodeMessagePairs ) / sizeof( mutexDriverErrorCodeMessagePairs[0] ) ) == ( MUTEX_DRIVER_ERROR_COUNT + 1U ),
+                  "mutexDriverErrorCodeMessagePairs needs one entry per mutex error code plus the catch-all" );
 #endif
 /**************************** HELPER MACROS ************************************/
 
@@ -322,6 +331,9 @@ sErrorCompact_t mutexInit( sMutex_t * const mutex )
 
         if( retValue._errorCode == ERROR_NONE )
         {
+#if ( MUTEX_BACKEND == MUTEX_BACKEND_WIN32 )
+            mutex->ownerThreadId = 0U;
+#endif
             mutex->locked = false;
             mutex->isrWaiterCount = 0U;
             for( i = 0U; i < MUTEX_MAX_ISR_WAITERS; i++ )
@@ -375,7 +387,15 @@ static void tryAcquireNative( sMutex_t * const mutex, bool * const acquired )
 #if ( MUTEX_BACKEND == MUTEX_BACKEND_PTHREAD )
     *acquired = ( pthread_mutex_trylock( &mutex->nativeHandle ) == 0 );
 #elif ( MUTEX_BACKEND == MUTEX_BACKEND_WIN32 )
-    *acquired = ( WaitForSingleObject( mutex->nativeHandle, 0U ) == WAIT_OBJECT_0 );
+    {
+        DWORD const waitResult = WaitForSingleObject( mutex->nativeHandle, 0U );
+
+        /* WAIT_ABANDONED means the previous holder's thread exited without
+           unlocking. Windows still hands ownership to us in that case, so it
+           counts as acquired -- treating it as a failure would leave us
+           holding a mutex nobody ever releases. */
+        *acquired = ( ( waitResult == WAIT_OBJECT_0 ) || ( waitResult == WAIT_ABANDONED ) );
+    }
 #elif ( MUTEX_BACKEND == MUTEX_BACKEND_ZEPHYR )
     *acquired = ( k_mutex_lock( &mutex->nativeHandle, K_NO_WAIT ) == 0 );
 #else /* MUTEX_BACKEND_CUSTOM */
@@ -391,7 +411,7 @@ static void tryAcquireNative( sMutex_t * const mutex, bool * const acquired )
 
     if( *acquired == true )
     {
-        mutex->locked = true;
+        markAcquired( mutex );
     }
 }
 
@@ -413,13 +433,18 @@ sErrorCompact_t mutexLock( sMutex_t * const mutex, uint32_t const timeoutMs )
         retValue = CREATE_ERROR( ERROR_MUTEX_LOCK_FROM_INTERRUPT_CONTEXT,
                                  NULL );
     }
+    else if( isHeldByCaller( mutex ) == true )
+    {
+        /* Locking again would deadlock forever (pthread) or quietly nest
+           (Win32) -- report it instead. */
+        retValue = CREATE_ERROR( ERROR_MUTEX_ALREADY_LOCKED, NULL );
+    }
     else
     {
 #if ( MUTEX_BACKEND == MUTEX_BACKEND_PTHREAD )
         if( timeoutMs == 0U )
         {
-            (void)pthread_mutex_lock( &mutex->nativeHandle );
-            acquired = true;
+            acquired = ( pthread_mutex_lock( &mutex->nativeHandle ) == 0 );
         }
         else
         {
@@ -443,8 +468,10 @@ sErrorCompact_t mutexLock( sMutex_t * const mutex, uint32_t const timeoutMs )
 #elif ( MUTEX_BACKEND == MUTEX_BACKEND_WIN32 )
         {
             DWORD const waitMs = ( timeoutMs == 0U ) ? INFINITE : (DWORD)timeoutMs;
+            DWORD const waitResult = WaitForSingleObject( mutex->nativeHandle, waitMs );
 
-            acquired = ( WaitForSingleObject( mutex->nativeHandle, waitMs ) == WAIT_OBJECT_0 );
+            /* WAIT_ABANDONED still gives us ownership -- see tryAcquireNative(). */
+            acquired = ( ( waitResult == WAIT_OBJECT_0 ) || ( waitResult == WAIT_ABANDONED ) );
         }
 #elif ( MUTEX_BACKEND == MUTEX_BACKEND_ZEPHYR )
         {
@@ -454,22 +481,41 @@ sErrorCompact_t mutexLock( sMutex_t * const mutex, uint32_t const timeoutMs )
         }
 #else /* MUTEX_BACKEND_CUSTOM */
         tryAcquireNative( mutex, &acquired );
-        if( ( acquired == false ) && ( THIS->yieldFunction != NULL ) )
+        if( timeoutMs == 0U )
+        {
+            /* 0 means wait forever, so keep trying until we get it. Give
+               the scheduler a turn between tries when there is one, so
+               whoever holds the mutex gets to run and release it. */
+            while( acquired == false )
+            {
+                if( THIS->yieldFunction != NULL )
+                {
+                    THIS->yieldFunction( 0U );
+                }
+                tryAcquireNative( mutex, &acquired );
+            }
+        }
+        else if( ( acquired == false ) && ( THIS->yieldFunction != NULL ) )
         {
             /* No wake-on-unlock notification exists for this backend by
                design (see yieldFunctionPtr_t's doc comment) -- yieldFunction
                is trusted to actually wait against the scheduler's own clock
-               for up to timeoutMs (or forever if 0), since cMutexDriver has
-               no portable clock source of its own to enforce that with. One
-               more check afterward is all that's left to do here. */
+               for up to timeoutMs, since cMutexDriver has no portable clock
+               source of its own to enforce that with. One more check
+               afterward is all that's left to do here. */
             THIS->yieldFunction( timeoutMs );
             tryAcquireNative( mutex, &acquired );
+        }
+        else
+        {
+            /* Busy, a timeout was given, and there's no way to wait for it:
+               fall through and report the timeout right away. */
         }
 #endif
 
         if( acquired == true )
         {
-            mutex->locked = true;
+            markAcquired( mutex );
         }
         else
         {
@@ -493,8 +539,22 @@ sErrorCompact_t mutexTryLock( sMutex_t * const mutex, bool * const acquired )
     }
     else if( irqNestingDepth() > 0U )
     {
+#if ( MUTEX_ALLOW_TRY_LOCK_FROM_ISR == DEF_TRUE )
+        /* Configured to allow this: behave exactly as if the ISR had called
+           mutexTryLockFromISR() itself, so a busy mutex still records this
+           interrupt as a waiter and re-pends it on unlock. */
+        retValue = mutexTryLockFromISR( mutex, acquired );
+#else
+        *acquired = false;
         retValue = CREATE_ERROR( ERROR_MUTEX_LOCK_FROM_INTERRUPT_CONTEXT,
                                  NULL );
+#endif
+    }
+    else if( isHeldByCaller( mutex ) == true )
+    {
+        /* Same reasoning as mutexLock() -- don't nest on Win32. */
+        *acquired = false;
+        retValue = CREATE_ERROR( ERROR_MUTEX_ALREADY_LOCKED, NULL );
     }
     else
     {
@@ -516,31 +576,68 @@ sErrorCompact_t mutexUnlock( sMutex_t * const mutex )
     {
         retValue = CREATE_ERROR( ERROR_NULL_POINTER, NULL );
     }
+#if ( ( MUTEX_BACKEND == MUTEX_BACKEND_PTHREAD ) || ( MUTEX_BACKEND == MUTEX_BACKEND_WIN32 ) )
+    else if( isHeldByCaller( mutex ) == false )
+    {
+        /* Not ours to release. Checked here, before touching anything,
+           because the native unlock call would refuse anyway (Win32) or
+           be undefined behavior (pthread) -- and before this check existed
+           we cleared 'locked' and re-pended the ISR waiters regardless. */
+        retValue = CREATE_ERROR( ERROR_MUTEX_NOT_OWNER, NULL );
+    }
+#endif
     else
     {
 #if ( MUTEX_BACKEND == MUTEX_BACKEND_PTHREAD )
-        (void)pthread_mutex_unlock( &mutex->nativeHandle );
+        /* Clear our bookkeeping *before* releasing: the moment the native
+           unlock happens another thread can grab the mutex and set these
+           itself, and we must not overwrite that afterward. */
+        mutex->locked = false;
+        if( pthread_mutex_unlock( &mutex->nativeHandle ) != 0 )
+        {
+            mutex->locked = true;
+            retValue = CREATE_ERROR( ERROR_INVALID_STATE, NULL );
+        }
 #elif ( MUTEX_BACKEND == MUTEX_BACKEND_WIN32 )
-        (void)ReleaseMutex( mutex->nativeHandle );
+        /* Same ordering reason as the pthread branch above. */
+        mutex->locked = false;
+        mutex->ownerThreadId = 0U;
+        if( ReleaseMutex( mutex->nativeHandle ) == FALSE )
+        {
+            mutex->ownerThreadId = GetCurrentThreadId();
+            mutex->locked = true;
+            retValue = CREATE_ERROR( ERROR_INVALID_STATE, NULL );
+        }
 #elif ( MUTEX_BACKEND == MUTEX_BACKEND_ZEPHYR )
-        (void)k_mutex_unlock( &mutex->nativeHandle );
+        /* k_mutex tracks its own owner and returns -EPERM for anyone else. */
+        if( k_mutex_unlock( &mutex->nativeHandle ) == 0 )
+        {
+            mutex->locked = false;
+        }
+        else
+        {
+            retValue = CREATE_ERROR( ERROR_MUTEX_NOT_OWNER, NULL );
+        }
 #else /* MUTEX_BACKEND_CUSTOM */
         CRITICAL_ENTER();
         mutex->locked = false;
         CRITICAL_EXIT();
 #endif
-        mutex->locked = false;
 
-        for( i = 0U; i < mutex->isrWaiterCount; i++ )
+        /* Only wake the waiting interrupts if the mutex was really released. */
+        if( retValue._errorCode == ERROR_NONE )
         {
-            if( ( mutex->isrWaiters[i].valid == true ) && ( THIS->rePendInterruptFunction != NULL ) )
+            for( i = 0U; i < mutex->isrWaiterCount; i++ )
             {
-                THIS->rePendInterruptFunction( mutex->isrWaiters[i].vectorAddress );
+                if( ( mutex->isrWaiters[i].valid == true ) && ( THIS->rePendInterruptFunction != NULL ) )
+                {
+                    THIS->rePendInterruptFunction( mutex->isrWaiters[i].vectorAddress );
+                }
+                mutex->isrWaiters[i].valid = false;
+                mutex->isrWaiters[i].vectorAddress = 0U;
             }
-            mutex->isrWaiters[i].valid = false;
-            mutex->isrWaiters[i].vectorAddress = 0U;
+            mutex->isrWaiterCount = 0U;
         }
-        mutex->isrWaiterCount = 0U;
     }
 
     return ( retValue );
@@ -586,7 +683,19 @@ sErrorCompact_t mutexTryLockFromISR( sMutex_t * const mutex, bool * const acquir
     }
     else
     {
-        tryAcquireNative( mutex, acquired );
+        if( isHeldByCaller( mutex ) == true )
+        {
+            /* The interrupt landed on top of the very thread that holds the
+               mutex (only possible where ISRs are simulated on a thread, e.g.
+               desktop builds). For an interrupt, that means "busy": it must
+               not nest into a lock the code it interrupted is in the middle
+               of using. */
+            *acquired = false;
+        }
+        else
+        {
+            tryAcquireNative( mutex, acquired );
+        }
 
         if( *acquired == false )
         {
@@ -622,6 +731,47 @@ sErrorCompact_t mutexTryLockFromISR( sMutex_t * const mutex, bool * const acquir
 }
 
 /************************ Static Function Implementations ***************/
+/**
+ * @brief Records that the calling thread now holds the mutex.
+ * @param mutex Pointer to the mutex that was just acquired.
+ * @note The owner is written *before* 'locked' is set. isHeldByCaller() reads
+ *       them in the opposite order, so another thread can never see
+ *       'locked' == true paired with a stale owner left over from a previous
+ *       holder. Both fields are volatile so the compiler keeps that order.
+ */
+static void markAcquired( sMutex_t * const mutex )
+{
+#if ( MUTEX_BACKEND == MUTEX_BACKEND_PTHREAD )
+    mutex->ownerThread = pthread_self();
+#elif ( MUTEX_BACKEND == MUTEX_BACKEND_WIN32 )
+    mutex->ownerThreadId = GetCurrentThreadId();
+#endif
+    /* MUTEX_BACKEND_ZEPHYR/MUTEX_BACKEND_CUSTOM: no owner tracked. */
+    mutex->locked = true;
+}
+
+/**
+ * @brief Reports whether the calling thread is the one holding the mutex.
+ * @param mutex Pointer to the mutex to check.
+ * @return true if the mutex is locked and the caller holds it. Always false on
+ *         MUTEX_BACKEND_ZEPHYR and MUTEX_BACKEND_CUSTOM, which don't track an
+ *         owner here.
+ */
+static bool isHeldByCaller( sMutex_t const * const mutex )
+{
+    bool retValue = false;
+
+#if ( MUTEX_BACKEND == MUTEX_BACKEND_PTHREAD )
+    retValue = ( ( mutex->locked == true ) && ( pthread_equal( mutex->ownerThread, pthread_self() ) != 0 ) );
+#elif ( MUTEX_BACKEND == MUTEX_BACKEND_WIN32 )
+    retValue = ( ( mutex->locked == true ) && ( mutex->ownerThreadId == GetCurrentThreadId() ) );
+#else
+    (void)mutex;
+#endif
+
+    return ( retValue );
+}
+
 /**
  * @brief Function to get the module ID of the mutex driver.
  */

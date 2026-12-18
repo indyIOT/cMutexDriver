@@ -53,14 +53,37 @@ extern "C" {
 #define MUTEX_MAX_ISR_WAITERS                                                4
 #endif
 
-/* sMutex_t is forced to this alignment (and, as a consequence, padded so its
- * size is a multiple of it too -- see cMutexDriverPub.h's comment on sMutex_t
- * for why). 32 matches the cache line size on most Cortex-M/A parts and x86,
- * which is the point: it keeps two mutex instances sitting in an array from
- * ever sharing a cache line and ping-ponging between cores/ISRs that each
- * hold a different one. */
+/* Whether mutexTryLock() may be called from interrupt context.
+ *  - DEF_FALSE (default): mutexTryLock() refuses inside an interrupt and
+ *    returns ERROR_MUTEX_LOCK_FROM_INTERRUPT_CONTEXT, so a thread-only API
+ *    can't be used from an ISR by accident. ISRs must call
+ *    mutexTryLockFromISR() directly.
+ *  - DEF_TRUE: inside an interrupt, mutexTryLock() hands off to
+ *    mutexTryLockFromISR(). Nothing blocks, and if the mutex is busy the
+ *    interrupt is recorded as a waiter and re-pended by mutexUnlock(). Turn
+ *    this on for code that is shared between threads and ISRs (e.g.
+ *    cCircularBufferDriver via MUTEX_IF_IRQ_TRY()).
+ * mutexLock() is never allowed from interrupt context, whatever this is set to.
+ * The library and everything that includes it must be built with the same
+ * value, so set it as a compile definition on the mutex driver target. */
+#ifndef MUTEX_ALLOW_TRY_LOCK_FROM_ISR
+#define MUTEX_ALLOW_TRY_LOCK_FROM_ISR                                        DEF_FALSE
+#endif
+
+/* Optional: force sMutex_t to this alignment (and, as a consequence, pad its
+ * size to a multiple of it too). Set it to the cache line size (e.g. 32 or
+ * 64) to keep two mutexes sitting next to each other in an array from
+ * sharing a cache line and ping-ponging between cores that each hold a
+ * different one.
+ *
+ * Off (0) by default, because:
+ *  - parts without a data cache (RP2040/Raspberry Pi Pico, most Cortex-M0+)
+ *    get nothing for it but wasted RAM, and
+ *  - cCircularBufferDriver embeds mutexes in a #pragma pack(1) control block
+ *    and hard-codes sizeof(sMutex_t) -- turning this on there means updating
+ *    CIRCULAR_BUFFER_MUTEX_SIZE_BYTES and the opaque handle's alignment. */
 #ifndef MUTEX_STRUCT_ALIGNMENT_BYTES
-#define MUTEX_STRUCT_ALIGNMENT_BYTES                                          32
+#define MUTEX_STRUCT_ALIGNMENT_BYTES                                         0
 #endif
 
 #ifndef MUTEX_LOGGING_ENABLED
