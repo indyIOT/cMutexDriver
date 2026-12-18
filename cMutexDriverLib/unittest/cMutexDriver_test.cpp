@@ -26,6 +26,20 @@
 #include "../publicInclude/cMutexDriverConfig.h"
 #include "../publicInclude/cMutexDriverErrorCodes.h"
 
+/* <windows.h> used to come in through cMutexDriverPub.h and quietly turn these
+   names into Windows' own error numbers (87, 111, 5023, 1460, 1247). */
+static_assert( ERROR_INVALID_PARAMETER == 0x0001, "ERROR_INVALID_PARAMETER has been redefined (windows.h?)" );
+static_assert( ERROR_BUFFER_OVERFLOW == 0x0003, "ERROR_BUFFER_OVERFLOW has been redefined (windows.h?)" );
+static_assert( ERROR_INVALID_STATE == 0x0006, "ERROR_INVALID_STATE has been redefined (windows.h?)" );
+static_assert( ERROR_TIMEOUT == 0x0007, "ERROR_TIMEOUT has been redefined (windows.h?)" );
+static_assert( ERROR_ALREADY_INITIALIZED == 0x000B, "ERROR_ALREADY_INITIALIZED has been redefined (windows.h?)" );
+
+/* After the checks above on purpose: this private header #undefs those names
+   again, which would hide a public header that had renumbered them. */
+#if ( MUTEX_BACKEND == MUTEX_BACKEND_WIN32 )
+#include "cMutexDriverWindows.h" /* CloseHandle() for the bad-handle test */
+#endif
+
 /* Private to the driver (include/cMutexDriver.h). Declared here directly rather
  * than including that header, so its THIS/CREATE_ERROR/ERROR_NONE macros don't
  * leak into the test. */
@@ -85,6 +99,17 @@ namespace
         return retValue;
     }
 
+    /* Every call the driver makes to the log callback, in order. Written
+       from whichever thread logs; tests only read it once those are joined. */
+    struct sLogCall_t
+    {
+        eLoggingType_t type;
+        string text;
+    };
+    vector<sLogCall_t> gLogCalls;
+    /* Optional: runs inside the log callback, e.g. to call back into the driver. */
+    function<void()> gLogHook;
+
     sErrorCompact_t fakeLogCallback( uint16_t moduleId,
                                      uint16_t line,
                                      eLoggingType_t type,
@@ -98,8 +123,13 @@ namespace
         vsnprintf( buffer, sizeof( buffer ), message, args );
         va_end( args );
 
-        cout << "[Module " << moduleId << ", Line " << line
-             << ", Type " << type << "] " << buffer << endl;
+        (void)moduleId;
+        (void)line;
+        gLogCalls.push_back( { type, buffer } );
+        if ( gLogHook )
+        {
+            gLogHook();
+        }
 
         return retValue;
     }
@@ -193,6 +223,8 @@ namespace
             resetMutexDriverForTest();
             gRePendCalls.clear();
             gRePendHook = nullptr;
+            gLogCalls.clear();
+            gLogHook = nullptr;
             gLastErrorHadMessage = false;
             gLastErrorMessage.clear();
         }
@@ -200,6 +232,7 @@ namespace
         void TearDown() override
         {
             gRePendHook = nullptr;
+            gLogHook = nullptr;
         }
 
         sErrorCompact_t initValid()
@@ -282,11 +315,27 @@ TEST_F( MutexDriverTest, InitWithNullCreateErrorCallbackFailsWithNullPointer )
     EXPECT_EQ( ERROR_NULL_POINTER, errorInfo._errorCode );
 }
 
+#if ( MUTEX_LOGGING_ENABLED == DEF_TRUE )
 TEST_F( MutexDriverTest, InitWithNullLogCallbackFailsWithNullPointer )
 {
     sErrorCompact_t errorInfo = initMutexDriver( (createErrorCallback_t)&fakeCreateErrorCallback, NULL, NULL, NULL );
     EXPECT_EQ( ERROR_NULL_POINTER, errorInfo._errorCode );
 }
+#else
+TEST_F( MutexDriverTest, InitWithNullLogCallbackSucceedsWhenLoggingIsOff )
+{
+    EXPECT_EQ( ERROR_NONE, initMutexDriver( (createErrorCallback_t)&fakeCreateErrorCallback, NULL, NULL, NULL )._errorCode );
+}
+
+TEST_F( MutexDriverTest, NothingIsLoggedWhenLoggingIsOff )
+{
+    ASSERT_EQ( ERROR_NONE, initValid()._errorCode );
+    sMutex_t mutex;
+    memset( &mutex, 0, sizeof( mutex ) );
+    EXPECT_EQ( ERROR_UNINITIALIZED, mutexLock( &mutex, 10U )._errorCode );
+    EXPECT_TRUE( gLogCalls.empty() );
+}
+#endif
 
 TEST_F( MutexDriverTest, InitWithNullRePendAndYieldStillSucceeds )
 {
@@ -295,6 +344,15 @@ TEST_F( MutexDriverTest, InitWithNullRePendAndYieldStillSucceeds )
     sErrorCompact_t errorInfo = initMutexDriver( (createErrorCallback_t)&fakeCreateErrorCallback,
                                                  (logCallback_t)&fakeLogCallback, NULL, NULL );
     EXPECT_EQ( ERROR_NONE, errorInfo._errorCode );
+}
+
+TEST_F( MutexDriverTest, CommonErrorCodesComeBackWithTheirProjectNumbers )
+{
+    /* Compared with literal numbers, not names: when <windows.h> renumbered
+       the names, it renumbered them in this file too, so a by-name check
+       passed while the driver returned 1247 for ERROR_ALREADY_INITIALIZED. */
+    ASSERT_EQ( 0U, initValid()._errorCode );
+    EXPECT_EQ( 0x000BU, initValid()._errorCode ) << "ERROR_ALREADY_INITIALIZED must be 11, not Windows' 1247";
 }
 
 TEST_F( MutexDriverTest, InitCalledTwiceReturnsAlreadyInitialized )
@@ -1415,6 +1473,102 @@ TEST_F( MutexDriverTest, WaiterRecordedWhileUnlockIsRePendingIsNotLost )
 /*****************************************************************************
  * Ownership -- backends that know which thread holds the mutex
  ****************************************************************************/
+
+#if ( MUTEX_LOGGING_ENABLED == DEF_TRUE )
+/*****************************************************************************
+ * Debug logging: failures worth a developer's attention are logged; expected
+ * outcomes aren't; never from an interrupt, never recursively.
+ ****************************************************************************/
+TEST_F( MutexDriverTest, FailuresWorthKnowingAboutAreLogged )
+{
+    ASSERT_EQ( ERROR_NONE, initValid()._errorCode );
+    sMutex_t mutex;
+    sMutex_t never;
+    memset( &never, 0, sizeof( never ) );
+    ASSERT_EQ( ERROR_NONE, mutexInit( &mutex )._errorCode );
+
+    EXPECT_EQ( ERROR_UNINITIALIZED, mutexLock( &never, 10U )._errorCode );
+    ASSERT_EQ( 1U, gLogCalls.size() );
+    EXPECT_EQ( LOGGING_TYPE_WARNING, gLogCalls[0].type );
+    EXPECT_NE( string::npos, gLogCalls[0].text.find( "mutexLock" ) ) << gLogCalls[0].text;
+    EXPECT_NE( string::npos, gLogCalls[0].text.find( "mutexInit" ) ) << gLogCalls[0].text;
+
+    ASSERT_EQ( ERROR_NONE, mutexLock( &mutex, 10U )._errorCode );
+    EXPECT_EQ( ERROR_MUTEX_DESTROY_WHILE_LOCKED, mutexDestroy( &mutex )._errorCode );
+    EXPECT_EQ( 2U, gLogCalls.size() );
+    ASSERT_EQ( ERROR_NONE, mutexUnlock( &mutex )._errorCode );
+    EXPECT_EQ( 2U, gLogCalls.size() ) << "success logs nothing";
+
+    (void)mutexDestroy( &mutex );
+}
+
+TEST_F( MutexDriverTest, ExpectedOutcomesAreNotLogged )
+{
+    /* A timeout is a normal answer for code that polls; logging it would
+       flood the log. */
+    ASSERT_EQ( ERROR_NONE, initValid()._errorCode );
+    sMutex_t mutex;
+    ASSERT_EQ( ERROR_NONE, mutexInit( &mutex )._errorCode );
+    {
+        LockHolder holder( &mutex );
+        EXPECT_EQ( ERROR_MUTEX_PEND_TIMEOUT, mutexLock( &mutex, 10U )._errorCode );
+    }
+    EXPECT_TRUE( gLogCalls.empty() );
+    (void)mutexDestroy( &mutex );
+}
+
+TEST_F( MutexDriverTest, DroppedIsrWaitersAreLoggedByTheNextUnlockFromAThread )
+{
+    /* An interrupt can't log, so when one finds the waiter list full it is
+       counted, and the next unlock from a thread reports it. */
+    ASSERT_EQ( ERROR_NONE, initValid()._errorCode );
+    sMutex_t mutex;
+    bool acquired = true;
+    ASSERT_EQ( ERROR_NONE, mutexInit( &mutex )._errorCode );
+    {
+        LockHolder holder( &mutex );
+        for ( uint32_t vector = 1U; vector <= ( MUTEX_MAX_ISR_WAITERS + 1U ); vector++ )
+        {
+            IRQ_ENTER( 300U + vector );
+            (void)mutexTryLockFromISR( &mutex, &acquired );
+            IRQ_EXIT();
+        }
+        EXPECT_TRUE( gLogCalls.empty() ) << "nothing may be logged from the interrupt itself";
+    } /* the holder thread unlocks here */
+
+    ASSERT_EQ( 1U, gLogCalls.size() );
+    EXPECT_NE( string::npos, gLogCalls[0].text.find( "waiter list full" ) ) << gLogCalls[0].text;
+    EXPECT_NE( string::npos, gLogCalls[0].text.find( "(1)" ) ) << gLogCalls[0].text;
+    (void)mutexDestroy( &mutex );
+}
+
+TEST_F( MutexDriverTest, NothingIsLoggedFromAnInterrupt )
+{
+    ASSERT_EQ( ERROR_NONE, initValid()._errorCode );
+    sMutex_t never;
+    memset( &never, 0, sizeof( never ) );
+    IRQ_ENTER( 311U );
+    EXPECT_EQ( ERROR_UNINITIALIZED, mutexUnlock( &never )._errorCode );
+    IRQ_EXIT();
+    EXPECT_TRUE( gLogCalls.empty() );
+}
+
+TEST_F( MutexDriverTest, LogCallbackThatFailsAgainDoesNotLoopForever )
+{
+    /* A log callback that itself hits a logged failure (here: using a mutex
+       that was never initialized) must not log again from inside the log. */
+    ASSERT_EQ( ERROR_NONE, initValid()._errorCode );
+    sMutex_t never;
+    memset( &never, 0, sizeof( never ) );
+    gLogHook = [&never]()
+    {
+        (void)mutexLock( &never, 10U );
+    };
+    EXPECT_EQ( ERROR_UNINITIALIZED, mutexLock( &never, 10U )._errorCode );
+    EXPECT_EQ( 1U, gLogCalls.size() );
+    gLogHook = nullptr;
+}
+#endif /* MUTEX_LOGGING_ENABLED */
 
 /* True if the mutex's owner field reads "nobody holds it". */
 static bool ownerFieldSaysNobody( sMutex_t const & mutex )

@@ -231,6 +231,8 @@ if( UNIT_TESTS AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unittest/cMutexDriver_test
             MUTEX_STRUCT_ALIGNMENT_BYTES=32
             MUTEX_ALLOW_TRY_LOCK_FROM_ISR=DEF_TRUE
             "AG_PORT_HEADER=\"irqTrackerTestPort.h\""
+            # ...and with logging compiled out, so that path is built and tested.
+            MUTEX_LOGGING_ENABLED=DEF_FALSE
     )
     add_dependencies(cMutexDriverCustomBackend GenerateMutexDriverVersion)
 

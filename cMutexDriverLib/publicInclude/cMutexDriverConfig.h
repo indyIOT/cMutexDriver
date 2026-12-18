@@ -105,6 +105,18 @@ extern "C" {
 #define MUTEX_STRUCT_ALIGNMENT_BYTES                                         0
 #endif
 
+/* Debug logging through the logCallback given to initMutexDriver().
+ *  - DEF_TRUE: the callback is required, and failures worth a developer's
+ *    attention are logged -- an OS mutex call failing, a thread re-locking a
+ *    mutex it holds, an unlock by a non-holder, a mutex used before
+ *    mutexInit(), a destroy refused because the mutex is locked, and
+ *    interrupts dropped because a waiter list was full (counted in the
+ *    interrupt, logged by the next unlock from a thread). Expected outcomes
+ *    such as a lock timing out aren't logged. Only failure paths pay
+ *    anything; a successful call costs one compare.
+ *    Never logged from an interrupt, never recursively, never blocking.
+ *  - DEF_FALSE: compiled out completely -- no calls, no message strings, no
+ *    state -- and the callback may be NULL. */
 #ifndef MUTEX_LOGGING_ENABLED
 #define MUTEX_LOGGING_ENABLED                                                DEF_TRUE
 #endif

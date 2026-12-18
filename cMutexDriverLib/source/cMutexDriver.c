@@ -15,6 +15,15 @@
 #include "cMutexDriverConfig.h"
 #include "cMutexDriverPub.h"
 #include "cMutexDriverVersion.h"
+#if ( MUTEX_BACKEND == MUTEX_BACKEND_WIN32 )
+/* Before cMutexDriver.h, whose NO_ERROR is only a fallback (#ifndef) for
+   winerror.h's identical one. */
+#include "cMutexDriverWindows.h"
+/* sMutex_t stores these as plain C types so the public header needn't
+   include <windows.h> -- make sure they really are the same size. */
+AG_STATIC_ASSERT( sizeof( HANDLE ) == sizeof( void * ), "sMutex_t.nativeHandle must be able to hold a HANDLE" );
+AG_STATIC_ASSERT( sizeof( DWORD ) == sizeof( uint32_t ), "sMutex_t.ownerThreadId must be able to hold a DWORD" );
+#endif
 #include "cMutexDriver.h"
 #ifdef __cplusplus
 extern "C" {
@@ -58,7 +67,9 @@ static sMutexDriverControlStruct_t mutexDriverControlStruct = {
                             .getModuleVersionFunction = getModuleVersion,
                             .isDriverInitializedFunction = isDriverInitialized },
     },
+#if ( MUTEX_LOGGING_ENABLED == DEF_TRUE )
     .logMessageFunction = NULL,
+#endif
     .createErrorFunction = NULL,
     .rePendInterruptFunction = NULL,
     .yieldFunction = NULL
@@ -84,6 +95,42 @@ sMutexDriverControlStruct_t * const THIS = &mutexDriverControlStruct;
 #endif
 static IRQ_TRACKER_STORAGE volatile uint32_t irqVectorStack[ IRQ_TRACKER_CORE_COUNT ][ IRQ_MAX_NESTING_DEPTH ];
 static IRQ_TRACKER_STORAGE volatile uint8_t irqStackDepth[ IRQ_TRACKER_CORE_COUNT ];
+
+/*============================ Logging (MUTEX_LOGGING_ENABLED) ===============
+ * Only failures worth a developer's attention are logged, and only from the
+ * failure path: on success MUTEX_LOG_FAILURE is a single compare. With
+ * MUTEX_LOGGING_ENABLED off it compiles to nothing -- no call, no strings, no
+ * state. Three safety rules, all in mutexLogInternal():
+ *   - never from an interrupt (a log callback may block or print),
+ *   - never recursively (a log callback that itself locks a mutex can't loop
+ *     back in here),
+ *   - best effort: a log another thread is making at that moment is skipped.
+ *============================================================================*/
+#if ( MUTEX_LOGGING_ENABLED == DEF_TRUE )
+static void mutexLogInternal( uint16_t const lineNumber,
+                              eLoggingType_t const type,
+                              char const * const operation,
+                              char const * const what,
+                              uint32_t const value );
+static void mutexLogFailureInternal( uint16_t const errorCode,
+                                     uint16_t const lineNumber,
+                                     char const * const operation );
+#define MUTEX_LOG_FAILURE( result, operation )                                          \
+    do                                                                                  \
+    {                                                                                   \
+        if( ( result )._errorCode != ERROR_NONE )                                       \
+        {                                                                               \
+            mutexLogFailureInternal( ( result )._errorCode, (uint16_t)__LINE__, ( operation ) ); \
+        }                                                                               \
+    } while( 0 )
+
+/* Interrupts that found a waiter list full and so will never be re-pended.
+   Counted in the interrupt (which can't log) and logged by the next unlock
+   made from a thread. Only touched under the waiter list guard. */
+static uint32_t droppedIsrWaiters = 0U;
+#else
+#define MUTEX_LOG_FAILURE( result, operation )      ( (void)0 )
+#endif
 
 /* What mutexInit() writes to sMutex_t.initMarker, and every other call
  * checks for. Any value but 0 would do; this one is unlikely in garbage. */
@@ -398,6 +445,9 @@ sErrorCompact_t initMutexDriver( createErrorCallback_t createErrorCallback,
             THIS->createErrorFunction = createErrorCallback;
 #if ( MUTEX_LOGGING_ENABLED == DEF_TRUE )
             THIS->logMessageFunction = logCallback;
+#else
+            /* Logging is compiled out: whatever was passed (NULL is fine) is never called. */
+            (void)logCallback;
 #endif
             THIS->rePendInterruptFunction = rePendInterruptFunction; /* NULL allowed -- e.g. a desktop build with no ISRs */
             THIS->yieldFunction = yieldFunction;                     /* NULL allowed -- only MUTEX_BACKEND_CUSTOM uses it */
@@ -424,6 +474,7 @@ void resetMutexDriverForTest( void )
     THIS->_driverControl._driverInfo._isInitialized = false;
 #if ( MUTEX_LOGGING_ENABLED == DEF_TRUE )
     THIS->logMessageFunction = NULL;
+    droppedIsrWaiters = 0U;
 #endif
     THIS->createErrorFunction = NULL;
     THIS->rePendInterruptFunction = NULL;
@@ -515,6 +566,7 @@ sErrorCompact_t mutexInit( sMutex_t * const mutex )
         }
     }
 
+    MUTEX_LOG_FAILURE( retValue, "mutexInit" );
     return ( retValue );
 }
 
@@ -590,6 +642,7 @@ sErrorCompact_t mutexDestroy( sMutex_t * const mutex )
         }
     }
 
+    MUTEX_LOG_FAILURE( retValue, "mutexDestroy" );
     return ( retValue );
 }
 
@@ -823,6 +876,7 @@ sErrorCompact_t mutexLock( sMutex_t * const mutex, uint32_t const timeoutMs )
         }
     }
 
+    MUTEX_LOG_FAILURE( retValue, "mutexLock" );
     return ( retValue );
 }
 
@@ -873,6 +927,7 @@ sErrorCompact_t mutexTryLock( sMutex_t * const mutex, bool * const acquired )
         retValue = CREATE_ERROR( ERROR_MUTEX_NATIVE_CALL_FAILED, NULL );
     }
 
+    MUTEX_LOG_FAILURE( retValue, "mutexTryLock" );
     return ( retValue );
 }
 
@@ -886,6 +941,10 @@ sErrorCompact_t mutexUnlock( sMutex_t * const mutex )
     uint8_t waitersToRePendCount = 0U;
     WAITER_LIST_STATE_T waiterListState;
     uint8_t i = 0U;
+#if ( MUTEX_LOGGING_ENABLED == DEF_TRUE )
+    uint32_t droppedToReport = 0U;
+    bool const fromThread = ( inInterruptContext() == false );
+#endif
 
     if( mutex == NULL )
     {
@@ -981,6 +1040,14 @@ sErrorCompact_t mutexUnlock( sMutex_t * const mutex )
                 mutex->isrWaiters[i].vectorAddress = 0U;
             }
             mutex->isrWaiterCount = 0U;
+#if ( MUTEX_LOGGING_ENABLED == DEF_TRUE )
+            /* Only a thread can log, so only a thread collects the count. */
+            if( true == fromThread )
+            {
+                droppedToReport = droppedIsrWaiters;
+                droppedIsrWaiters = 0U;
+            }
+#endif
             WAITER_LIST_UNLOCK( waiterListState );
 
             /* Re-pend with the guard released: a re-pended interrupt may run
@@ -995,6 +1062,15 @@ sErrorCompact_t mutexUnlock( sMutex_t * const mutex )
         }
     }
 
+#if ( MUTEX_LOGGING_ENABLED == DEF_TRUE )
+    if( droppedToReport > 0U )
+    {
+        mutexLogInternal( (uint16_t)__LINE__, LOGGING_TYPE_WARNING, "mutexTryLockFromISR",
+                          "interrupts found a waiter list full (MUTEX_MAX_ISR_WAITERS) and will not be re-pended; count",
+                          droppedToReport );
+    }
+#endif
+    MUTEX_LOG_FAILURE( retValue, "mutexUnlock" );
     return ( retValue );
 }
 
@@ -1024,6 +1100,7 @@ sErrorCompact_t mutexIsLocked( sMutex_t const * const mutex, bool * const isLock
         *isLocked = mutex->locked;
     }
 
+    MUTEX_LOG_FAILURE( retValue, "mutexIsLocked" );
     return ( retValue );
 }
 
@@ -1109,6 +1186,9 @@ sErrorCompact_t mutexTryLockFromISR( sMutex_t * const mutex, bool * const acquir
                 else
                 {
                     waiterListFull = true;
+#if ( MUTEX_LOGGING_ENABLED == DEF_TRUE )
+                    droppedIsrWaiters++;
+#endif
                 }
             }
         }
@@ -1127,6 +1207,7 @@ sErrorCompact_t mutexTryLockFromISR( sMutex_t * const mutex, bool * const acquir
         }
     }
 
+    MUTEX_LOG_FAILURE( retValue, "mutexTryLockFromISR" );
     return ( retValue );
 }
 
@@ -1192,6 +1273,81 @@ static bool isHeldByCaller( sMutex_t const * const mutex )
 
     return ( retValue );
 }
+
+#if ( MUTEX_LOGGING_ENABLED == DEF_TRUE )
+/* Set while a log call is running -- see the logging notes at the top. */
+static volatile bool logCallInProgress = false;
+
+/**
+ * @brief Logs one event through the registered log callback, if it's safe to.
+ * @param lineNumber Source line, for the log.
+ * @param type Severity.
+ * @param operation Which public function it happened in.
+ * @param what What went wrong.
+ * @param value Printed after the message (an error code or a count).
+ */
+static void mutexLogInternal( uint16_t const lineNumber,
+                              eLoggingType_t const type,
+                              char const * const operation,
+                              char const * const what,
+                              uint32_t const value )
+{
+    if( ( THIS->logMessageFunction != NULL ) &&
+        ( false == logCallInProgress ) &&
+        ( false == inInterruptContext() ) )
+    {
+        logCallInProgress = true;
+        (void)THIS->logMessageFunction( THIS->_driverControl._driverInfo._moduleID, lineNumber, type,
+                                        "%s: %s (%lu)", operation, what, (unsigned long)value );
+        logCallInProgress = false;
+    }
+}
+
+/**
+ * @brief Logs a public function's failure, if it's one worth a developer's
+ *        attention. Expected outcomes -- a lock timing out, an interrupt
+ *        finding the mutex busy, a NULL argument the caller is told about --
+ *        aren't logged, so polling code can't flood the log.
+ * @param errorCode The function's result.
+ * @param lineNumber Source line, for the log.
+ * @param operation Which public function.
+ */
+static void mutexLogFailureInternal( uint16_t const errorCode,
+                                     uint16_t const lineNumber,
+                                     char const * const operation )
+{
+    eLoggingType_t type = LOGGING_TYPE_WARNING;
+    char const * what = NULL;
+
+    switch( errorCode )
+    {
+        case ERROR_MUTEX_NATIVE_CALL_FAILED:
+            type = LOGGING_TYPE_ERROR;
+            what = "OS mutex call failed -- bad or torn-down handle, or out of OS resources; error";
+            break;
+        case ERROR_MUTEX_ALREADY_LOCKED:
+            what = "the caller already holds this mutex (it isn't recursive); error";
+            break;
+        case ERROR_MUTEX_NOT_OWNER:
+            what = "unlock by a thread or interrupt that doesn't hold the mutex; error";
+            break;
+        case ERROR_UNINITIALIZED:
+            what = "mutex used before mutexInit() or after mutexDestroy(); error";
+            break;
+        case ERROR_MUTEX_DESTROY_WHILE_LOCKED:
+            what = "destroy refused because the mutex is still locked; error";
+            break;
+        default:
+            /* Expected or self-explanatory: not logged. */
+            break;
+    }
+
+    if( what != NULL )
+    {
+        mutexLogInternal( lineNumber, type, operation, what, errorCode );
+    }
+}
+#endif /* MUTEX_LOGGING_ENABLED */
 
 /**
  * @brief Reports whether we're running in an interrupt handler.

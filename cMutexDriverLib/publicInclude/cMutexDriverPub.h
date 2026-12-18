@@ -28,13 +28,12 @@
 #include <pthread.h>
 #include <time.h>
 #elif ( MUTEX_BACKEND == MUTEX_BACKEND_WIN32 )
-/* Without this, windows.h drags in the COM/OLE headers, which #define THIS
- * for C-style COM vtables -- directly clobbering this driver's own THIS
- * singleton pointer (see cMutexDriver.h). */
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
+/* No <windows.h> here, on purpose: it #defines ERROR_INVALID_PARAMETER,
+ * ERROR_TIMEOUT and three more common error names with Windows' own values,
+ * which would silently renumber them in every file that includes this
+ * header. sMutex_t uses plain C types for its two Windows fields instead
+ * (checked against HANDLE/DWORD in cMutexDriver.c); only the driver's own
+ * source includes <windows.h>, through include/cMutexDriverWindows.h. */
 #elif ( MUTEX_BACKEND == MUTEX_BACKEND_ZEPHYR )
 #include <zephyr/kernel.h>
 #endif
@@ -134,7 +133,7 @@ typedef struct
      * it can't support mutexLock()'s timeoutMs. WaitForSingleObject() takes
      * a millisecond timeout directly (including INFINITE), which is exactly
      * what's needed here. */
-    MUTEX_STRUCT_ALIGNAS HANDLE nativeHandle;
+    MUTEX_STRUCT_ALIGNAS void * nativeHandle; /* a Win32 HANDLE */
 #elif ( MUTEX_BACKEND == MUTEX_BACKEND_ZEPHYR )
     /* A binary semaphore, not a k_mutex: Zephyr forbids k_mutex_lock() and
      * k_mutex_unlock() from an interrupt (even with K_NO_WAIT), while
@@ -170,7 +169,7 @@ typedef struct
      * lock again and must unlock that many times -- so without this a second
      * lock from the same thread would quietly nest, and one unlock would
      * make 'locked' read false while the mutex is in fact still held. */
-    volatile DWORD ownerThreadId;
+    volatile uint32_t ownerThreadId; /* a Win32 thread ID (DWORD) */
 #endif
     /* Kept in sync by every backend so mutexIsLocked() is a plain read
      * regardless of backend. For MUTEX_BACKEND_CUSTOM this flag *is* the
