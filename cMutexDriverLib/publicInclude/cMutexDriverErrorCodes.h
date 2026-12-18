@@ -38,7 +38,10 @@ typedef enum
      *         mutexLock()/mutexTryLock() instead of locking it a second time,
      *         which would deadlock (pthread) or silently nest (Win32). */
     ERROR_MUTEX_ALREADY_LOCKED,
-    /** @brief Mutex Pend timeout */
+    /** @brief mutexLock() waited the whole timeoutMs and the mutex never
+     *         came free. Only a real timeout -- any other failure of the
+     *         wait is ERROR_MUTEX_NATIVE_CALL_FAILED. (Not returned when
+     *         timeoutMs is 0, which waits forever.) */
     ERROR_MUTEX_PEND_TIMEOUT,
     /** @brief mutexInit() was called while IRQ_ENTER() has recorded that
      *         we're inside an interrupt -- initializing a mutex isn't
@@ -49,10 +52,26 @@ typedef enum
      *         released and no waiting interrupts are re-pended. Only the
      *         pthread, Win32 and Zephyr backends can detect this. */
     ERROR_MUTEX_NOT_OWNER,
+    /** @brief The operating system's own mutex call failed for a reason other
+     *         than the mutex being busy or a wait timing out -- e.g. Win32
+     *         WAIT_FAILED (bad or closed handle), pthread EINVAL/EDEADLK/
+     *         EAGAIN, or CreateMutex()/pthread_mutex_init() failing. Usually
+     *         means a corrupted or torn-down mutex, or out of OS resources;
+     *         retrying won't help. */
+    ERROR_MUTEX_NATIVE_CALL_FAILED,
+    /** @brief mutexDestroy() was called on a mutex that's locked -- even by
+     *         the caller. Nothing is torn down and the mutex stays usable:
+     *         unlock it first, then destroy it. */
+    ERROR_MUTEX_DESTROY_WHILE_LOCKED,
+    /** @brief mutexDestroy() was called from an interrupt handler. Nothing
+     *         is torn down; tearing a mutex down isn't something an ISR
+     *         should be doing (same rule as mutexInit()). */
+    ERROR_MUTEX_DESTROY_FROM_INTERRUPT_CONTEXT,
     /** @brief Last mutex driver error code. Keep this pointing at the last
      *         entry above -- the error message table in cMutexDriver.c is
-     *         sized from it. */
-    LAST_MUTEX_DRIVER_ERROR_CODE = ERROR_MUTEX_NOT_OWNER
+     *         sized from it. New codes go at the end so existing numbers
+     *         (and old logs) keep their meaning. */
+    LAST_MUTEX_DRIVER_ERROR_CODE = ERROR_MUTEX_DESTROY_FROM_INTERRUPT_CONTEXT
 } eMutexDriverErrorCodes_t;
 #endif // MUTEX_DRIVER_ERROR_CODES
 

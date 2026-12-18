@@ -10,12 +10,15 @@
 #include <cstdint>
 #include <cstdarg>   // va_list, va_start, va_end
 #include <cstdio>    // vsnprintf
+#include <cstring>   // memset
 #include <iostream>
 #include <vector>
 #include <thread>
 #include <atomic>
 #include <chrono>
 #include <set>
+#include <functional>
+#include <memory>
 #include <string>
 #include "commonMacros.h"
 #include "commonTypes.h"
@@ -34,9 +37,29 @@ extern "C" sErrorCompact_t createMutexDriverErrorSafe( uint16_t errorCode,
 
 using namespace std;
 
+#if defined( MUTEX_CUSTOM_OWNER_TEST_PORT )
+/* The custom backend's "which thread is this?" hook -- see
+   customOwnerTestPort.h. Hands each thread the next number from 1 up. */
+extern "C" uintptr_t mutexTestCurrentThreadId( void )
+{
+    static atomic<uintptr_t> nextId{ 1U };
+    thread_local uintptr_t const myId = nextId++;
+    return myId;
+}
+#endif
+
+#if defined( IRQ_TRACKER_TEST_PORT )
+/* Which core the IRQ tracker thinks it's on -- see irqTrackerTestPort.h. */
+extern "C" volatile uint32_t gIrqTestCurrentCore = 0U;
+#endif
+
 namespace
 {
     vector<uint32_t> gRePendCalls;
+
+    /* Optional: runs inside every re-pend, i.e. while mutexUnlock() is still
+       working through its waiters. Lets a test act at exactly that moment. */
+    function<void( uint32_t )> gRePendHook;
 
     /* What the driver passed as the message on the most recent error. */
     bool gLastErrorHadMessage = false;
@@ -84,6 +107,10 @@ namespace
     void fakeRePendInterrupt( uint32_t const vectorAddress )
     {
         gRePendCalls.push_back( vectorAddress );
+        if ( gRePendHook )
+        {
+            gRePendHook( vectorAddress );
+        }
     }
 
     void fakeYield( uint32_t const timeoutMs )
@@ -160,10 +187,19 @@ namespace
     protected:
         void SetUp() override
         {
+#if defined( IRQ_TRACKER_TEST_PORT )
+            gIrqTestCurrentCore = 0U;
+#endif
             resetMutexDriverForTest();
             gRePendCalls.clear();
+            gRePendHook = nullptr;
             gLastErrorHadMessage = false;
             gLastErrorMessage.clear();
+        }
+
+        void TearDown() override
+        {
+            gRePendHook = nullptr;
         }
 
         sErrorCompact_t initValid()
@@ -317,6 +353,166 @@ TEST_F( MutexDriverTest, MutexDestroyWithNullReturnsNullPointer )
     EXPECT_EQ( ERROR_NULL_POINTER, mutexDestroy( NULL )._errorCode );
 }
 
+TEST_F( MutexDriverTest, ZeroFilledMutexIsRejectedAsUninitialized )
+{
+    /* A zeroed native handle isn't a usable mutex on Win32 or Zephyr, so
+       skipping mutexInit() must be reported -- not turned into a timeout,
+       or worse, a "successful" lock of nothing. */
+    ASSERT_EQ( ERROR_NONE, initValid()._errorCode );
+
+    sMutex_t mutex;
+    memset( &mutex, 0, sizeof( mutex ) );
+
+    EXPECT_EQ( ERROR_UNINITIALIZED, mutexLock( &mutex, 10U )._errorCode );
+
+    bool acquired = true;
+    EXPECT_EQ( ERROR_UNINITIALIZED, mutexTryLock( &mutex, &acquired )._errorCode );
+    EXPECT_FALSE( acquired );
+
+    acquired = true;
+    IRQ_ENTER( 71U );
+    EXPECT_EQ( ERROR_UNINITIALIZED, mutexTryLockFromISR( &mutex, &acquired )._errorCode );
+    IRQ_EXIT();
+    EXPECT_FALSE( acquired );
+    EXPECT_EQ( 0U, mutex.isrWaiterCount ) << "an uninitialized mutex must not record waiters";
+
+    bool isLocked = false;
+    EXPECT_EQ( ERROR_UNINITIALIZED, mutexIsLocked( &mutex, &isLocked )._errorCode );
+    EXPECT_EQ( ERROR_UNINITIALIZED, mutexUnlock( &mutex )._errorCode );
+    EXPECT_EQ( ERROR_UNINITIALIZED, mutexDestroy( &mutex )._errorCode );
+}
+
+TEST_F( MutexDriverTest, DestroyedMutexIsRejectedAsUninitialized )
+{
+    ASSERT_EQ( ERROR_NONE, initValid()._errorCode );
+
+    sMutex_t mutex;
+    bool acquired = true;
+    ASSERT_EQ( ERROR_NONE, mutexInit( &mutex )._errorCode );
+    ASSERT_EQ( ERROR_NONE, mutexDestroy( &mutex )._errorCode );
+
+    EXPECT_EQ( ERROR_UNINITIALIZED, mutexLock( &mutex, 10U )._errorCode );
+    EXPECT_EQ( ERROR_UNINITIALIZED, mutexTryLock( &mutex, &acquired )._errorCode );
+    EXPECT_FALSE( acquired );
+    EXPECT_EQ( ERROR_UNINITIALIZED, mutexUnlock( &mutex )._errorCode );
+    EXPECT_EQ( ERROR_UNINITIALIZED, mutexDestroy( &mutex )._errorCode ) << "a second destroy must not close the handle again";
+}
+
+TEST_F( MutexDriverTest, MutexInitAfterDestroyMakesItUsableAgain )
+{
+    ASSERT_EQ( ERROR_NONE, initValid()._errorCode );
+
+    sMutex_t mutex;
+    ASSERT_EQ( ERROR_NONE, mutexInit( &mutex )._errorCode );
+    ASSERT_EQ( ERROR_NONE, mutexDestroy( &mutex )._errorCode );
+    ASSERT_EQ( ERROR_NONE, mutexInit( &mutex )._errorCode );
+
+    EXPECT_EQ( ERROR_NONE, mutexLock( &mutex, 10U )._errorCode );
+    EXPECT_EQ( ERROR_NONE, mutexUnlock( &mutex )._errorCode );
+
+    (void)mutexDestroy( &mutex );
+}
+
+TEST_F( MutexDriverTest, EveryCallRefusesWhileTheDriverIsUninitialized )
+{
+    /* A mutex made while the driver was up stays a valid mutex, but with
+       the driver down there's no error callback or re-pend function -- so
+       every call must refuse rather than carry on half-configured. */
+    ASSERT_EQ( ERROR_NONE, initValid()._errorCode );
+
+    sMutex_t mutex;
+    bool acquired = true;
+    bool isLocked = true;
+    ASSERT_EQ( ERROR_NONE, mutexInit( &mutex )._errorCode );
+
+    resetMutexDriverForTest();
+
+    EXPECT_EQ( ERROR_UNINITIALIZED, mutexLock( &mutex, 10U )._errorCode );
+    EXPECT_EQ( ERROR_UNINITIALIZED, mutexTryLock( &mutex, &acquired )._errorCode );
+    EXPECT_FALSE( acquired );
+    acquired = true;
+    IRQ_ENTER( 151U );
+    EXPECT_EQ( ERROR_UNINITIALIZED, mutexTryLockFromISR( &mutex, &acquired )._errorCode );
+    IRQ_EXIT();
+    EXPECT_FALSE( acquired );
+    EXPECT_EQ( 0U, mutex.isrWaiterCount );
+    EXPECT_EQ( ERROR_UNINITIALIZED, mutexIsLocked( &mutex, &isLocked )._errorCode );
+    EXPECT_EQ( ERROR_UNINITIALIZED, mutexUnlock( &mutex )._errorCode );
+    EXPECT_EQ( ERROR_UNINITIALIZED, mutexDestroy( &mutex )._errorCode );
+
+    /* Back up again, the same mutex works -- nothing was torn down. */
+    ASSERT_EQ( ERROR_NONE, initValid()._errorCode );
+    EXPECT_EQ( ERROR_NONE, mutexLock( &mutex, 10U )._errorCode );
+    EXPECT_EQ( ERROR_NONE, mutexUnlock( &mutex )._errorCode );
+    EXPECT_EQ( ERROR_NONE, mutexDestroy( &mutex )._errorCode );
+}
+
+TEST_F( MutexDriverTest, DestroyWhileHeldByTheCallerIsRefusedAndLeavesItUsable )
+{
+    /* Even the holder has to unlock first: destroying a held mutex is
+       undefined for pthread and closes a handle in use on Win32. */
+    ASSERT_EQ( ERROR_NONE, initValid()._errorCode );
+
+    sMutex_t mutex;
+    bool isLocked = false;
+    ASSERT_EQ( ERROR_NONE, mutexInit( &mutex )._errorCode );
+    ASSERT_EQ( ERROR_NONE, mutexLock( &mutex, 10U )._errorCode );
+
+    EXPECT_EQ( ERROR_MUTEX_DESTROY_WHILE_LOCKED, mutexDestroy( &mutex )._errorCode );
+
+    /* Nothing was torn down: still locked, still ours to unlock. */
+    ASSERT_EQ( ERROR_NONE, mutexIsLocked( &mutex, &isLocked )._errorCode );
+    EXPECT_TRUE( isLocked );
+    EXPECT_EQ( ERROR_NONE, mutexUnlock( &mutex )._errorCode );
+
+    EXPECT_EQ( ERROR_NONE, mutexDestroy( &mutex )._errorCode );
+    EXPECT_EQ( ERROR_UNINITIALIZED, mutexLock( &mutex, 10U )._errorCode ) << "the second destroy attempt should have really destroyed it";
+}
+
+TEST_F( MutexDriverTest, DestroyWhileAnotherThreadHoldsItKeepsItsWaitingInterrupts )
+{
+    /* A waiting interrupt is only re-pended by an unlock. Destroying the
+       mutex out from under its holder used to drop that waiter for good. */
+    ASSERT_EQ( ERROR_NONE, initValid()._errorCode );
+
+    sMutex_t mutex;
+    bool acquired = true;
+    ASSERT_EQ( ERROR_NONE, mutexInit( &mutex )._errorCode );
+
+    {
+        LockHolder holder( &mutex );
+
+        IRQ_ENTER( 131U );
+        ASSERT_EQ( ERROR_NONE, mutexTryLockFromISR( &mutex, &acquired )._errorCode );
+        IRQ_EXIT();
+        ASSERT_FALSE( acquired );
+
+        EXPECT_EQ( ERROR_MUTEX_DESTROY_WHILE_LOCKED, mutexDestroy( &mutex )._errorCode );
+        EXPECT_EQ( 1U, mutex.isrWaiterCount );
+    } /* holder unlocks here */
+
+    ASSERT_EQ( 1U, gRePendCalls.size() );
+    EXPECT_EQ( 131U, gRePendCalls[0] );
+    EXPECT_EQ( ERROR_NONE, mutexDestroy( &mutex )._errorCode );
+}
+
+TEST_F( MutexDriverTest, DestroyFromInterruptContextIsRefused )
+{
+    ASSERT_EQ( ERROR_NONE, initValid()._errorCode );
+
+    sMutex_t mutex;
+    ASSERT_EQ( ERROR_NONE, mutexInit( &mutex )._errorCode );
+
+    IRQ_ENTER( 141U );
+    EXPECT_EQ( ERROR_MUTEX_DESTROY_FROM_INTERRUPT_CONTEXT, mutexDestroy( &mutex )._errorCode );
+    IRQ_EXIT();
+
+    /* Nothing was torn down. */
+    EXPECT_EQ( ERROR_NONE, mutexLock( &mutex, 10U )._errorCode );
+    EXPECT_EQ( ERROR_NONE, mutexUnlock( &mutex )._errorCode );
+    EXPECT_EQ( ERROR_NONE, mutexDestroy( &mutex )._errorCode );
+}
+
 /*****************************************************************************
  * mutexLock() / mutexTryLock() / mutexUnlock() / mutexIsLocked() -- thread context
  ****************************************************************************/
@@ -355,7 +551,7 @@ TEST_F( MutexDriverTest, LockOnBusyMutexTimesOut )
         sErrorCompact_t errorInfo = mutexLock( &mutex, 50U ); // 50ms
         auto const elapsedMs = chrono::duration_cast<chrono::milliseconds>( chrono::steady_clock::now() - start ).count();
 
-        EXPECT_EQ( ERROR_TIMEOUT, errorInfo._errorCode );
+        EXPECT_EQ( ERROR_MUTEX_PEND_TIMEOUT, errorInfo._errorCode );
         // Loose bounds -- this is timing-sensitive by nature. Should return at
         // roughly the requested timeout, not immediately and not way past it.
         EXPECT_GE( elapsedMs, 25 );
@@ -527,16 +723,122 @@ TEST_F( MutexDriverTest, NestingDepthBeyondMaxStillCountsButStopsRecordingVector
     EXPECT_EQ( 0U, irqNestingDepth() );
 }
 
+#if defined( _DEBUG ) || !defined( NDEBUG )
+TEST_F( MutexDriverTest, ExtraIrqExitStopsAtTheAssertInDebugBuilds )
+{
+    /* IRQ_EXIT() without a matching IRQ_ENTER() is a handler bug, and a
+       debug build should say so loudly rather than carry on. */
+    EXPECT_DEATH( IRQ_EXIT(), "assert failed: irqStackDepth" );
+    EXPECT_EQ( 0U, irqNestingDepth() ) << "the dying call ran in a child process; this one is untouched";
+}
+#else
 TEST_F( MutexDriverTest, ExtraIrqExitDoesNotUnderflow )
 {
+    /* With asserts compiled out, the extra exit is ignored instead of
+       wrapping the depth round to 255. */
     IRQ_EXIT();
     IRQ_EXIT();
     EXPECT_EQ( 0U, irqNestingDepth() );
 }
+#endif
 
 /*****************************************************************************
  * mutexLock() / mutexTryLock() forbidden from interrupt context
  ****************************************************************************/
+
+#if ( IRQ_TRACKER_PER_THREAD == DEF_TRUE )
+TEST_F( MutexDriverTest, SimulatedInterruptOnOneThreadIsInvisibleToOtherThreads )
+{
+    /* Desktop builds simulate interrupts on ordinary threads. Before the
+       tracker was per thread, one thread inside IRQ_ENTER() made every
+       thread look like it was in an interrupt -- so an unrelated thread's
+       mutexLock() was refused. */
+    ASSERT_EQ( ERROR_NONE, initValid()._errorCode );
+
+    sMutex_t mutex;
+    ASSERT_EQ( ERROR_NONE, mutexInit( &mutex )._errorCode );
+
+    IRQ_ENTER( 101U );
+    ASSERT_EQ( 1U, irqNestingDepth() );
+
+    uint8_t otherThreadDepth = 99U;
+    bool otherThreadHasVector = true;
+    uint16_t otherThreadLockResult = 0xFFFFU;
+    thread other( [&]()
+    {
+        uint32_t vector = 0U;
+
+        otherThreadDepth = irqNestingDepth();
+        otherThreadHasVector = irqCurrentVector( &vector );
+        otherThreadLockResult = mutexLock( &mutex, 10U )._errorCode;
+        if ( otherThreadLockResult == ERROR_NONE )
+        {
+            (void)mutexUnlock( &mutex );
+        }
+    } );
+    other.join();
+
+    EXPECT_EQ( 1U, irqNestingDepth() ) << "this thread is still in its interrupt";
+    IRQ_EXIT();
+
+    EXPECT_EQ( 0U, otherThreadDepth );
+    EXPECT_FALSE( otherThreadHasVector );
+    EXPECT_EQ( ERROR_NONE, otherThreadLockResult ) << "a thread not in an interrupt must be allowed to lock";
+
+    (void)mutexDestroy( &mutex );
+}
+#endif /* IRQ_TRACKER_PER_THREAD */
+
+#if defined( IRQ_TRACKER_TEST_PORT )
+TEST_F( MutexDriverTest, EachCoreHasItsOwnInterruptStack )
+{
+    /* Two-core build: an interrupt on core 1 must not put core 0 in
+       interrupt context, and each core's vectors stay in its own row. */
+    uint32_t vector = 0U;
+
+    gIrqTestCurrentCore = 1U;
+    IRQ_ENTER( 111U );
+    IRQ_ENTER( 112U );
+
+    gIrqTestCurrentCore = 0U;
+    EXPECT_EQ( 0U, irqNestingDepth() ) << "core 1's interrupts leaked into core 0";
+    EXPECT_FALSE( irqCurrentVector( &vector ) );
+    IRQ_ENTER( 101U );
+    ASSERT_TRUE( irqCurrentVector( &vector ) );
+    EXPECT_EQ( 101U, vector );
+
+    gIrqTestCurrentCore = 1U;
+    EXPECT_EQ( 2U, irqNestingDepth() );
+    ASSERT_TRUE( irqCurrentVector( &vector ) );
+    EXPECT_EQ( 112U, vector ) << "core 0's interrupt overwrote core 1's slot";
+    IRQ_EXIT();
+    ASSERT_TRUE( irqCurrentVector( &vector ) );
+    EXPECT_EQ( 111U, vector );
+    IRQ_EXIT();
+    EXPECT_EQ( 0U, irqNestingDepth() );
+
+    gIrqTestCurrentCore = 0U;
+    EXPECT_EQ( 1U, irqNestingDepth() ) << "core 1's exits must not unwind core 0";
+    IRQ_EXIT();
+    EXPECT_EQ( 0U, irqNestingDepth() );
+}
+
+TEST_F( MutexDriverTest, OutOfRangeCoreIndexStaysInsideTheTracker )
+{
+    /* A wrong IRQ_TRACKER_CURRENT_CORE() must not write past the array --
+       it's treated as core 0. */
+    uint32_t vector = 0U;
+
+    gIrqTestCurrentCore = 7U;
+    IRQ_ENTER( 121U );
+
+    gIrqTestCurrentCore = 0U;
+    EXPECT_EQ( 1U, irqNestingDepth() );
+    ASSERT_TRUE( irqCurrentVector( &vector ) );
+    EXPECT_EQ( 121U, vector );
+    IRQ_EXIT();
+}
+#endif /* IRQ_TRACKER_TEST_PORT */
 
 TEST_F( MutexDriverTest, LockFromInterruptContextIsRejected )
 {
@@ -1054,10 +1356,115 @@ TEST_F( MutexDriverTest, UnlockWithNoRePendFunctionStillClearsWaiters )
     (void)mutexDestroy( &mutex );
 }
 
-#if ( ( MUTEX_BACKEND == MUTEX_BACKEND_WIN32 ) || ( MUTEX_BACKEND == MUTEX_BACKEND_PTHREAD ) )
+TEST_F( MutexDriverTest, WaiterRecordedWhileUnlockIsRePendingIsNotLost )
+{
+    /* mutexUnlock() used to re-pend the waiters it saw and only then zero the
+       count. If, in between, another thread took the mutex and an interrupt
+       failed against that new holder and recorded itself, the zero wiped the
+       new waiter out and it was never re-pended. The re-pend callback runs
+       inside exactly that window, so use it to make the race happen every
+       time. */
+    ASSERT_EQ( ERROR_NONE, initValid()._errorCode );
+
+    sMutex_t mutex;
+    bool acquired = true;
+    ASSERT_EQ( ERROR_NONE, mutexInit( &mutex )._errorCode );
+
+    unique_ptr<LockHolder> firstHolder( new LockHolder( &mutex ) );
+    unique_ptr<LockHolder> secondHolder;
+
+    IRQ_ENTER( 51U );
+    EXPECT_EQ( ERROR_NONE, mutexTryLockFromISR( &mutex, &acquired )._errorCode );
+    IRQ_EXIT();
+    ASSERT_FALSE( acquired );
+    ASSERT_EQ( 1U, mutex.isrWaiterCount );
+
+    gRePendHook = [&]( uint32_t const vectorAddress )
+    {
+        if ( vectorAddress == 51U )
+        {
+            /* The first holder has released the mutex and is re-pending.
+               Another thread takes it, then an interrupt finds it busy. */
+            bool isrAcquired = true;
+
+            secondHolder.reset( new LockHolder( &mutex ) );
+            IRQ_ENTER( 52U );
+            EXPECT_EQ( ERROR_NONE, mutexTryLockFromISR( &mutex, &isrAcquired )._errorCode );
+            IRQ_EXIT();
+            EXPECT_FALSE( isrAcquired );
+        }
+    };
+
+    firstHolder.reset(); /* unlock -> re-pends 51 -> hook runs */
+
+    ASSERT_EQ( 1U, mutex.isrWaiterCount ) << "the interrupt that recorded itself during the re-pend was wiped from the list";
+    EXPECT_EQ( 52U, mutex.isrWaiters[0].vectorAddress );
+    EXPECT_TRUE( mutex.isrWaiters[0].valid );
+
+    secondHolder.reset(); /* its unlock must re-pend 52 */
+
+    vector<uint32_t> const expected = { 51U, 52U };
+    EXPECT_EQ( expected, gRePendCalls );
+    EXPECT_EQ( 0U, mutex.isrWaiterCount );
+
+    (void)mutexDestroy( &mutex );
+}
+
+#if ( ( MUTEX_BACKEND == MUTEX_BACKEND_WIN32 ) || ( MUTEX_BACKEND == MUTEX_BACKEND_PTHREAD ) || ( MUTEX_BACKEND == MUTEX_BACKEND_ZEPHYR ) || \
+      ( ( MUTEX_BACKEND == MUTEX_BACKEND_CUSTOM ) && defined( MUTEX_CUSTOM_CURRENT_THREAD_ID ) ) )
 /*****************************************************************************
  * Ownership -- backends that know which thread holds the mutex
  ****************************************************************************/
+
+/* True if the mutex's owner field reads "nobody holds it". */
+static bool ownerFieldSaysNobody( sMutex_t const & mutex )
+{
+#if ( MUTEX_BACKEND == MUTEX_BACKEND_PTHREAD )
+    return ( mutex.ownerToken == 0U );
+#elif ( MUTEX_BACKEND == MUTEX_BACKEND_WIN32 )
+    return ( mutex.ownerThreadId == 0U );
+#elif ( MUTEX_BACKEND == MUTEX_BACKEND_ZEPHYR )
+    return ( mutex.ownerThread == NULL );
+#else /* MUTEX_BACKEND_CUSTOM with MUTEX_CUSTOM_CURRENT_THREAD_ID */
+    return ( mutex.ownerThread == 0U );
+#endif
+}
+
+TEST_F( MutexDriverTest, UnlockClearsTheOwnerSoAnEarlierHolderIsNeverMistakenForTheCurrentOne )
+{
+    /* "Do I hold this?" reads only the owner field, which is only safe on
+       weakly ordered CPUs (ARM) if every unlock clears it -- otherwise a
+       thread that held the mutex earlier can read its own stale ID next to
+       another thread's new lock and be told ERROR_MUTEX_ALREADY_LOCKED.
+       x86 never reorders like that, so check the property directly. */
+    ASSERT_EQ( ERROR_NONE, initValid()._errorCode );
+
+    sMutex_t mutex;
+    bool acquired = false;
+    ASSERT_EQ( ERROR_NONE, mutexInit( &mutex )._errorCode );
+    EXPECT_TRUE( ownerFieldSaysNobody( mutex ) ) << "after mutexInit()";
+
+    ASSERT_EQ( ERROR_NONE, mutexLock( &mutex, 10U )._errorCode );
+    EXPECT_FALSE( ownerFieldSaysNobody( mutex ) ) << "while held";
+    ASSERT_EQ( ERROR_NONE, mutexUnlock( &mutex )._errorCode );
+    EXPECT_TRUE( ownerFieldSaysNobody( mutex ) ) << "after a thread's unlock";
+
+    IRQ_ENTER( 161U );
+    ASSERT_EQ( ERROR_NONE, mutexTryLockFromISR( &mutex, &acquired )._errorCode );
+    ASSERT_TRUE( acquired );
+    ASSERT_EQ( ERROR_NONE, mutexUnlock( &mutex )._errorCode );
+    IRQ_EXIT();
+    EXPECT_TRUE( ownerFieldSaysNobody( mutex ) ) << "after an interrupt's unlock";
+
+    /* The symptom itself: this thread held it before; now another does.
+       This thread must be told "busy", never "you already hold it". */
+    {
+        LockHolder holder( &mutex );
+        EXPECT_EQ( ERROR_MUTEX_PEND_TIMEOUT, mutexLock( &mutex, 10U )._errorCode );
+    }
+
+    (void)mutexDestroy( &mutex );
+}
 
 TEST_F( MutexDriverTest, LockTwiceFromSameThreadReturnsAlreadyLocked )
 {
@@ -1176,7 +1583,43 @@ TEST_F( MutexDriverTest, IsrOnTopOfHoldingThreadSeesMutexAsBusy )
 
     (void)mutexDestroy( &mutex );
 }
-#endif /* MUTEX_BACKEND_WIN32 || MUTEX_BACKEND_PTHREAD */
+#endif /* backends that track the owner */
+
+#if ( MUTEX_BACKEND == MUTEX_BACKEND_ZEPHYR ) || \
+    ( ( MUTEX_BACKEND == MUTEX_BACKEND_CUSTOM ) && defined( MUTEX_CUSTOM_CURRENT_THREAD_ID ) )
+TEST_F( MutexDriverTest, MutexTakenByAnIsrIsReleasedOnlyByAnIsr )
+{
+    /* On Zephyr, and the custom backend with owner tracking, a mutex taken
+       in an interrupt is owned by "an interrupt", not by whichever thread
+       happened to be interrupted -- so that thread can't release it out from
+       under the handler. (pthread/Win32 track the OS thread, and desktop
+       builds run simulated interrupts on the calling thread, so there the
+       "interrupt" and the thread are the same owner.) */
+    ASSERT_EQ( ERROR_NONE, initValid()._errorCode );
+
+    sMutex_t mutex;
+    bool acquired = false;
+    bool isLocked = false;
+    ASSERT_EQ( ERROR_NONE, mutexInit( &mutex )._errorCode );
+
+    IRQ_ENTER( 81U );
+    ASSERT_EQ( ERROR_NONE, mutexTryLockFromISR( &mutex, &acquired )._errorCode );
+    IRQ_EXIT();
+    ASSERT_TRUE( acquired );
+
+    EXPECT_EQ( ERROR_MUTEX_NOT_OWNER, mutexUnlock( &mutex )._errorCode );
+    ASSERT_EQ( ERROR_NONE, mutexIsLocked( &mutex, &isLocked )._errorCode );
+    EXPECT_TRUE( isLocked );
+
+    IRQ_ENTER( 81U );
+    EXPECT_EQ( ERROR_NONE, mutexUnlock( &mutex )._errorCode );
+    IRQ_EXIT();
+    ASSERT_EQ( ERROR_NONE, mutexIsLocked( &mutex, &isLocked )._errorCode );
+    EXPECT_FALSE( isLocked );
+
+    (void)mutexDestroy( &mutex );
+}
+#endif /* MUTEX_BACKEND_ZEPHYR || owner-tracking MUTEX_BACKEND_CUSTOM */
 
 #if ( MUTEX_BACKEND == MUTEX_BACKEND_WIN32 )
 TEST_F( MutexDriverTest, AbandonedMutexIsAcquiredByNextLocker )
@@ -1199,6 +1642,38 @@ TEST_F( MutexDriverTest, AbandonedMutexIsAcquiredByNextLocker )
     EXPECT_EQ( ERROR_NONE, mutexUnlock( &mutex )._errorCode );
 
     (void)mutexDestroy( &mutex );
+}
+
+TEST_F( MutexDriverTest, BadNativeHandleIsReportedAsOsFailureNotTimeout )
+{
+    /* A broken handle used to come back as ERROR_TIMEOUT, so a torn-down or
+       corrupted mutex looked like ordinary contention. Break it behind the
+       driver's back and check every way in says what really happened. */
+    ASSERT_EQ( ERROR_NONE, initValid()._errorCode );
+
+    sMutex_t mutex;
+    bool acquired = true;
+    ASSERT_EQ( ERROR_NONE, mutexInit( &mutex )._errorCode );
+
+    /* NULL rather than a closed handle: a closed handle's value can be
+       reused by another object in the process before the test ends. */
+    (void)CloseHandle( mutex.nativeHandle );
+    mutex.nativeHandle = NULL;
+
+    EXPECT_EQ( ERROR_MUTEX_NATIVE_CALL_FAILED, mutexLock( &mutex, 10U )._errorCode );
+    EXPECT_EQ( ERROR_MUTEX_NATIVE_CALL_FAILED, mutexLock( &mutex, 0U )._errorCode ) << "wait-forever must not hang on a bad handle";
+
+    EXPECT_EQ( ERROR_MUTEX_NATIVE_CALL_FAILED, mutexTryLock( &mutex, &acquired )._errorCode );
+    EXPECT_FALSE( acquired );
+
+    acquired = true;
+    IRQ_ENTER( 91U );
+    EXPECT_EQ( ERROR_MUTEX_NATIVE_CALL_FAILED, mutexTryLockFromISR( &mutex, &acquired )._errorCode );
+    IRQ_EXIT();
+    EXPECT_FALSE( acquired );
+    EXPECT_EQ( 0U, mutex.isrWaiterCount ) << "nobody will ever unlock a broken mutex to re-pend this interrupt";
+
+    (void)mutexDestroy( &mutex ); /* skips CloseHandle for the NULL handle */
 }
 #endif /* MUTEX_BACKEND_WIN32 */
 
@@ -1246,7 +1721,7 @@ TEST_F( MutexDriverTest, CustomLockWithZeroTimeoutAndNoYieldWaitsForRelease )
 TEST_F( MutexDriverTest, CustomLockWithTimeoutAndNoYieldFailsRightAway )
 {
     /* With a timeout but no way to wait (no yield function, no clock),
-       the documented behavior is a single check and then ERROR_TIMEOUT. */
+       the documented behavior is a single check and then ERROR_MUTEX_PEND_TIMEOUT. */
     ASSERT_EQ( ERROR_NONE, initMutexDriver( (createErrorCallback_t)&fakeCreateErrorCallback,
                                             (logCallback_t)&fakeLogCallback, &fakeRePendInterrupt, NULL )._errorCode );
 
@@ -1255,15 +1730,17 @@ TEST_F( MutexDriverTest, CustomLockWithTimeoutAndNoYieldFailsRightAway )
 
     {
         LockHolder holder( &mutex );
-        EXPECT_EQ( ERROR_TIMEOUT, mutexLock( &mutex, 50U )._errorCode );
+        EXPECT_EQ( ERROR_MUTEX_PEND_TIMEOUT, mutexLock( &mutex, 50U )._errorCode );
     }
 
     (void)mutexDestroy( &mutex );
 }
 
+#if !defined( MUTEX_CUSTOM_CURRENT_THREAD_ID )
 TEST_F( MutexDriverTest, CustomUnlockOfUnlockedMutexIsHarmless )
 {
-    /* No owner tracking on this backend, so there's nothing to reject. */
+    /* No owner tracking without the scheduler hook, so there's nothing to
+       reject. (With it, the ownership tests above expect ERROR_MUTEX_NOT_OWNER.) */
     ASSERT_EQ( ERROR_NONE, initValid()._errorCode );
 
     sMutex_t mutex;
@@ -1277,4 +1754,5 @@ TEST_F( MutexDriverTest, CustomUnlockOfUnlockedMutexIsHarmless )
 
     (void)mutexDestroy( &mutex );
 }
+#endif /* !MUTEX_CUSTOM_CURRENT_THREAD_ID */
 #endif /* MUTEX_BACKEND_CUSTOM */

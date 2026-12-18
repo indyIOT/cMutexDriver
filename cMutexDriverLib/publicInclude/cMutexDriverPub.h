@@ -14,17 +14,17 @@
 #ifndef C_MUTEX_DRIVER_PUB_H
 #define C_MUTEX_DRIVER_PUB_H
 
-#if !defined( MUTEX_ALLOW_TRY_LOCK_FROM_ISR ) || \
-    ( ( MUTEX_ALLOW_TRY_LOCK_FROM_ISR != DEF_TRUE ) && ( MUTEX_ALLOW_TRY_LOCK_FROM_ISR != DEF_FALSE ) )
-#error "MUTEX_ALLOW_TRY_LOCK_FROM_ISR must be defined as DEF_TRUE or DEF_FALSE (see cMutexDriverConfig.h)"
-#endif
+/* Every setting is checked at the end of cMutexDriverConfig.h. */
 
 #if ( MUTEX_BACKEND == MUTEX_BACKEND_PTHREAD )
-/* pthread_mutex_timedlock()/clock_gettime() need this exposed before the
- * first system header pulls in the C library's feature-selection macros. */
-#ifndef _POSIX_C_SOURCE
-#define _POSIX_C_SOURCE 200809L
-#endif
+/* No feature macro (_POSIX_C_SOURCE) here: one only works if it's defined
+ * before the first system header of a file, which a header included after
+ * others can't promise. This header only needs the pthread_mutex_t type,
+ * which <pthread.h> always declares. cMutexDriver.c itself needs
+ * clock_gettime()/pthread_mutex_timedlock(), so the build defines
+ * _POSIX_C_SOURCE=200809L for it -- see cmutexdriver_apply_posix_settings()
+ * in cMutexDriverLib/CMakeLists.txt. Building it without that CMake file?
+ * Add -D_POSIX_C_SOURCE=200809L for cMutexDriver.c yourself. */
 #include <pthread.h>
 #include <time.h>
 #elif ( MUTEX_BACKEND == MUTEX_BACKEND_WIN32 )
@@ -39,7 +39,7 @@
 #include <zephyr/kernel.h>
 #endif
 /* MUTEX_BACKEND_CUSTOM needs no native header -- sMutex_t's own 'locked'
- * flag, guarded by CRITICAL_ENTER()/CRITICAL_EXIT(), is the whole primitive. */
+ * flag, guarded by CRITICAL_ENTER( S )/CRITICAL_EXIT( S ), is the whole primitive. */
 
 #ifdef __cplusplus
 extern "C" {
@@ -93,7 +93,11 @@ typedef struct
 /**
  * @brief A single mutex instance. One of these per protected resource --
  *        unlike the other drivers in this codebase, this is not a singleton.
- * @note Zero-initialize (or use mutexInit()) before first use.
+ * @note Call mutexInit() before first use. Zero-filling is NOT enough: a
+ *       zeroed native handle isn't a valid mutex on Win32 or Zephyr. Every
+ *       other call returns ERROR_UNINITIALIZED for a mutex that hasn't been
+ *       through mutexInit(), or has been through mutexDestroy() since (see
+ *       initMarker below).
  */
 /* Optional forced alignment for sMutex_t -- see MUTEX_STRUCT_ALIGNMENT_BYTES
  * in cMutexDriverConfig.h. Expands to nothing when that is 0 (the default). */
@@ -117,11 +121,13 @@ typedef struct
      * cCircularBufferDriver hard-codes (CIRCULAR_BUFFER_MUTEX_SIZE_BYTES). */
 #if ( MUTEX_BACKEND == MUTEX_BACKEND_PTHREAD )
     MUTEX_STRUCT_ALIGNAS pthread_mutex_t nativeHandle;
-    /* Which thread holds the mutex. Only meaningful while 'locked' is true
-     * (pthread_t has no "nobody" value). Lets mutexLock() refuse to deadlock
-     * on a mutex the caller already holds, and mutexUnlock() refuse to
-     * release one it doesn't. */
-    volatile pthread_t ownerThread;
+    /* Which thread holds the mutex, as a per-thread token (the address of a
+     * thread-local in cMutexDriver.c), 0 when nobody does. Not a pthread_t:
+     * pthread_t has no "nobody" value, and the owner must be cleared on
+     * unlock -- see isHeldByCaller() in cMutexDriver.c for why. Lets
+     * mutexLock() refuse to deadlock on a mutex the caller already holds,
+     * and mutexUnlock() refuse to release one it doesn't. */
+    volatile uintptr_t ownerToken;
 #elif ( MUTEX_BACKEND == MUTEX_BACKEND_WIN32 )
     /* A kernel Mutex object, not a CRITICAL_SECTION -- CRITICAL_SECTION has
      * no timeout API at all (TryEnterCriticalSection is all-or-nothing), so
@@ -130,7 +136,20 @@ typedef struct
      * what's needed here. */
     MUTEX_STRUCT_ALIGNAS HANDLE nativeHandle;
 #elif ( MUTEX_BACKEND == MUTEX_BACKEND_ZEPHYR )
-    MUTEX_STRUCT_ALIGNAS struct k_mutex nativeHandle;
+    /* A binary semaphore, not a k_mutex: Zephyr forbids k_mutex_lock() and
+     * k_mutex_unlock() from an interrupt (even with K_NO_WAIT), while
+     * k_sem_take( K_NO_WAIT ) and k_sem_give() are allowed there -- and
+     * mutexTryLockFromISR() needs exactly that. The cost: k_sem has no
+     * priority inheritance, so while a low-priority thread holds the mutex a
+     * medium-priority thread can run ahead of a high-priority one waiting on
+     * it. Keep held sections short. */
+    MUTEX_STRUCT_ALIGNAS struct k_sem nativeHandle;
+    /* Which thread holds the mutex: NULL while it's free, a reserved marker
+     * while an interrupt holds it. k_sem has no owner of its own, so the
+     * driver tracks it --
+     * lets mutexLock() refuse a second lock from the holder (a semaphore
+     * would just deadlock) and mutexUnlock() refuse anyone else. */
+    k_tid_t volatile ownerThread;
 #endif
     /* For MUTEX_BACKEND_CUSTOM there is no nativeHandle, so this is the first
      * member and carries the optional alignment instead. */
@@ -138,6 +157,12 @@ typedef struct
     MUTEX_STRUCT_ALIGNAS sMutexIsrWaiter_t isrWaiters[ MUTEX_MAX_ISR_WAITERS ];
 #else
     sMutexIsrWaiter_t isrWaiters[ MUTEX_MAX_ISR_WAITERS ];
+#endif
+#if ( MUTEX_BACKEND == MUTEX_BACKEND_CUSTOM ) && defined( MUTEX_CUSTOM_CURRENT_THREAD_ID )
+    /* Who holds the mutex: MUTEX_CUSTOM_CURRENT_THREAD_ID() of the holding
+     * thread, UINTPTR_MAX if an interrupt took it, 0 when nobody does. See
+     * MUTEX_CUSTOM_CURRENT_THREAD_ID in cMutexDriverConfig.h. */
+    volatile uintptr_t ownerThread;
 #endif
 #if ( MUTEX_BACKEND == MUTEX_BACKEND_WIN32 )
     /* Which thread holds the mutex, 0 when nobody does (Windows never hands
@@ -152,6 +177,12 @@ typedef struct
      * mutex -- there's no separate nativeHandle to go with it. */
     volatile bool locked;
     uint8_t isrWaiterCount;
+    /* Set to a fixed value by mutexInit() and cleared by mutexDestroy();
+     * every other call checks it first and returns ERROR_UNINITIALIZED if
+     * it's wrong. Catches a zero-filled, never-initialized or destroyed
+     * mutex every time; random garbage has a 1 in 65536 chance of passing.
+     * Two bytes so 64-bit Win32 stays at 48 bytes. */
+    uint16_t initMarker;
 } sMutex_t;
 
 #if ( MUTEX_STRUCT_ALIGNMENT_BYTES > 0 )
@@ -167,7 +198,8 @@ AG_STATIC_ASSERT( ( sizeof( sMutex_t ) % MUTEX_STRUCT_ALIGNMENT_BYTES ) == 0,
 
 /**
  * @brief Initializes the mutex driver. Must be called once before any
- *        mutexXxx() function is used.
+ *        mutexXxx() function is used: until it has succeeded, every one of
+ *        them returns ERROR_UNINITIALIZED and does nothing.
  * @param createErrorCallback Pointer to a function for creating errors.
  * @param logCallback Pointer to a function for logging messages.
  * @param rePendInterruptFunction Pointer to a function that re-pends an
@@ -199,7 +231,7 @@ extern void resetMutexDriverForTest( void );
  * @return sCommonDriverAccessorStruct_t Structure containing accessors to
  *         get the module ID, version string, and other information about the mutex driver.
  */
-extern sCommonDriverAccessorStruct_t const * const getMutexDriverInfoAccessors( void );
+extern sCommonDriverAccessorStruct_t const * getMutexDriverInfoAccessors( void );
 
 /*============================================================================
  * PER-MUTEX PUBLIC INTERFACE -- thread context
@@ -215,8 +247,20 @@ extern sErrorCompact_t mutexInit( sMutex_t * const mutex );
 /**
  * @brief Tears down a mutex. Do not use it again afterward without calling
  *        mutexInit() on it first.
+ * @note The mutex must be unlocked -- even its holder must unlock before
+ *       destroying -- and this must be called from a thread, not an ISR.
+ *       Either mistake is refused with nothing torn down, so the mutex stays
+ *       usable.
+ * @note Destroying a mutex other threads might still lock is the caller's
+ *       bug, as with any mutex API: the "unlocked" check and the teardown
+ *       aren't one atomic step, so a lock landing in between can't always be
+ *       caught (pthread reports it as ERROR_MUTEX_NATIVE_CALL_FAILED).
  * @param mutex Pointer to the mutex to destroy.
- * @return sErrorCompact_t structure containing error information if an error occurred.
+ * @return ERROR_NONE on success; ERROR_NULL_POINTER; ERROR_UNINITIALIZED if
+ *         it was never initialized or is already destroyed;
+ *         ERROR_MUTEX_DESTROY_FROM_INTERRUPT_CONTEXT;
+ *         ERROR_MUTEX_DESTROY_WHILE_LOCKED; ERROR_MUTEX_NATIVE_CALL_FAILED if
+ *         the OS refused (the mutex is left working).
  */
 extern sErrorCompact_t mutexDestroy( sMutex_t * const mutex );
 
@@ -232,9 +276,12 @@ extern sErrorCompact_t mutexDestroy( sMutex_t * const mutex );
  *        available. If the timeout is set to zero it will block indefinitely
  *        until the mutex is available.
  * @return sErrorCompact_t structure containing error information. ERROR_NONE
- *         on success, ERROR_TIMEOUT if timeoutMs elapsed without acquiring it,
- *         ERROR_MUTEX_ALREADY_LOCKED if the calling thread already holds it
- *         (pthread and Win32 backends -- the mutex is not recursive).
+ *         on success, ERROR_MUTEX_PEND_TIMEOUT if timeoutMs elapsed without
+ *         acquiring it, ERROR_MUTEX_ALREADY_LOCKED if the calling thread
+ *         already holds it (pthread, Win32, Zephyr, and custom with
+ *         MUTEX_CUSTOM_CURRENT_THREAD_ID -- the mutex is not recursive), ERROR_MUTEX_NATIVE_CALL_FAILED if the OS wait
+ *         failed for any other reason (e.g. a bad handle), ERROR_UNINITIALIZED
+ *         if mutexInit() hasn't been called on it.
  */
 extern sErrorCompact_t mutexLock( sMutex_t * const mutex, uint32_t const timeoutMs );
 
